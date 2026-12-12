@@ -393,22 +393,26 @@ pub fn hints(terms: &[String], local: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Whisper's prompt: as many hints as fit, comma-separated. Tokens are estimated at one per two
-/// bytes, which overcounts the identifiers and words this list holds, so the real count stays
-/// under the limit rather than near it.
+/// Whisper's prompt: as many hints as fit, framed as a sentence. Whisper reads its prompt as the
+/// transcript just before the clip, so a bare list primes list-like output and garbles names
+/// ("serv.rs"); a sentence that uses them got every identifier right on recorded clips where no
+/// prompt and a bare list both missed. Tokens are estimated at one per two bytes, which overcounts
+/// the identifiers and words this list holds, so the real count stays under the limit.
 pub fn whisper_prompt(hints: &[String]) -> String {
-    let mut out = String::new();
+    let Some(first) = hints.first() else { return String::new() };
+    let head = format!("We are working in {first}. Names used here: ");
+    let mut list = String::new();
     for h in hints {
-        let next = if out.is_empty() { h.len() } else { out.len() + 2 + h.len() };
+        let next = head.len() + list.len() + if list.is_empty() { 0 } else { 2 } + h.len() + 1;
         if next.div_ceil(2) > PROMPT_TOKENS {
             break;
         }
-        if !out.is_empty() {
-            out.push_str(", ");
+        if !list.is_empty() {
+            list.push_str(", ");
         }
-        out.push_str(h);
+        list.push_str(h);
     }
-    out
+    format!("{head}{list}.")
 }
 
 /// Cheap facts about where the words will go: the git branch, and the names at the top of the
@@ -496,7 +500,8 @@ pub fn selfcheck() -> anyhow::Result<()> {
     let many: Vec<String> = (0..200).map(|i| format!("identifier_{i}")).collect();
     let p = whisper_prompt(&hints(&many, &[]));
     assert!(p.len().div_ceil(2) <= PROMPT_TOKENS && p.len() > 300, "the Whisper prompt is not near its budget: {}", p.len());
-    assert!(p.starts_with("identifier_0, identifier_1"));
+    assert!(p.starts_with("We are working in identifier_0. Names used here: identifier_0, identifier_1"));
+    assert!(p.ends_with('.') && whisper_prompt(&[]).is_empty());
     assert_eq!(hints(&many, &[]).len(), 60);
 
     // Requests: the right endpoint, the key only in a header, never in the URL.
