@@ -116,7 +116,7 @@ pub enum AgentEvent {
 }
 
 /// Human-readable provenance for a model result — the phone's honesty invariant
-/// ("via groq · llama-3.3-70b" / "via laptop"). The key never leaves home, so a
+/// ("via groq · qwen3.8-27b" / "via laptop"). The key never leaves home, so a
 /// broker call is honestly attributed to the trusted machine, not the phone.
 pub fn provenance(cfg: &AgentConfig) -> String {
     if cfg.provider == "broker" {
@@ -298,7 +298,7 @@ fn provider_chain() -> Vec<Provider> {
         (k, tag, url.to_string(), model.to_string())
     };
     if let Ok(k) = env_var("LLM_KEY") {
-        chain.push(p(k, "custom", "https://api.groq.com/openai/v1", "llama-3.1-8b-instant"));
+        chain.push(p(k, "custom", "https://api.groq.com/openai/v1", "qwen/qwen3.8-27b"));
     }
     // Enterprise gateways win over consumer keys — a box deliberately configured
     // for Bedrock/Azure means to use it. Bearer/api-key auth only (no SigV4).
@@ -342,10 +342,10 @@ fn provider_chain() -> Vec<Provider> {
         chain.push(p(k, "openai", "https://api.openai.com/v1", "gpt-4o-mini"));
     }
     if let Ok(k) = std::env::var("GROQ_API_KEY") {
-        // Llama-3.3-70B-versatile: a live, non-reasoning default on Groq's fast
-        // free tier. (This is the fallback for any task the ring doesn't map — so
-        // it must be a currently-served model; Groq retires open models often.)
-        chain.push(p(k, "groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"));
+        // Qwen3.8-27B: served on Groq's free tier, answers plainly and fast. This is the
+        // fallback for any task the ring doesn't map, so it must be a currently-served model:
+        // Groq retires open models often (every Llama it served is gone as of 2026-12).
+        chain.push(p(k, "groq", "https://api.groq.com/openai/v1", "qwen/qwen3.8-27b"));
     }
     if let Ok(k) = std::env::var("GEMINI_API_KEY").or_else(|_| std::env::var("GOOGLE_API_KEY")) {
         // Flash-Lite: cheapest + highest free-tier limits. (Pinned dated
@@ -434,7 +434,7 @@ impl AgentConfig {
                 String::new(),
                 "none",
                 "https://api.groq.com/openai/v1".to_string(),
-                "llama-3.1-8b-instant".to_string(),
+                "qwen/qwen3.8-27b".to_string(),
             ));
 
         // Explicit URL/model overrides apply to any provider.
@@ -460,7 +460,7 @@ impl AgentConfig {
             crate::integration::Path::Groq => AgentConfig {
                 url: "https://api.groq.com/openai/v1".to_string(),
                 key: crate::integration::groq_key().unwrap_or_default(),
-                model: env_var("LLM_MODEL").unwrap_or_else(|_| "llama-3.3-70b-versatile".to_string()),
+                model: env_var("LLM_MODEL").unwrap_or_else(|_| "qwen/qwen3.8-27b".to_string()),
                 provider: "groq",
                 max_tokens: 512,
                 temperature: 0.3,

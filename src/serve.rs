@@ -2922,7 +2922,7 @@ fn looks_like_key_failure(text: &str) -> bool {
 }
 
 /// A short "who answered" label for the phone: provider + the model's short name
-/// (`groq · llama-3.3-70b-versatile`). The broker path hides the model it picks.
+/// (`groq · qwen/qwen3.8-27b`). The broker path hides the model it picks.
 fn agent_provenance(cfg: &crate::agent::AgentConfig) -> String {
     if cfg.provider == "broker" {
         return "broker".to_string();
