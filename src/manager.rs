@@ -250,7 +250,7 @@ fn sane_workspace_name(s: &str) -> Option<String> {
     (!t.is_empty() && t.chars().count() <= 40).then_some(t)
 }
 
-fn parse_actions(front: &str) -> Vec<serde_json::Value> {
+pub fn parse_actions(front: &str) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     let mut in_actions = false;
     for line in front.lines() {
@@ -272,10 +272,32 @@ fn parse_actions(front: &str) -> Vec<serde_json::Value> {
             })
         };
         if let (Some(id), Some(label), Some(keys)) = (get("id"), get("label"), get("keys")) {
-            out.push(serde_json::json!({ "id": id, "label": label, "keys": keys.replace("\\r", "\r") }));
+            let mut a = serde_json::json!({ "id": id, "label": label, "keys": keys.replace("\\r", "\r") });
+            if get("recommended").as_deref() == Some("true") {
+                a["recommended"] = serde_json::json!(true);
+            }
+            out.push(a);
         }
     }
     out
+}
+
+/// The brief behind a blocked pane's question: the goal, what is done, and what the choice turns
+/// on. All three or nothing — a decision screen missing its tradeoffs is a question without the
+/// reason to answer it one way, and the phone falls back to the bare question instead.
+pub fn parse_decision(front: &str) -> Option<serde_json::Value> {
+    let block: Vec<&str> = front
+        .lines()
+        .skip_while(|l| !l.starts_with("decision:"))
+        .skip(1)
+        .take_while(|l| l.starts_with("  "))
+        .collect();
+    let field = |k: &str| front_field(&block.join("\n"), k).filter(|v| !v.is_empty());
+    Some(serde_json::json!({
+        "goal": field("goal")?,
+        "done": field("done")?,
+        "tradeoffs": field("tradeoffs")?,
+    }))
 }
 
 /// Filesystem mtime in epoch seconds. Cards carry `created` in their frontmatter, but "when was
@@ -896,6 +918,7 @@ pub fn view(repo: &Path, ts: u64, stale_secs: u64) -> serde_json::Value {
                             d.join("workspaces").join(format!("{}.md", p.wid))).ok())
                         .and_then(|t| split_front(&t).map(|(f, _)| f.to_string()));
                     let actions = front.as_deref().map(parse_actions).unwrap_or_default();
+                    let decision = front.as_deref().and_then(parse_decision);
                     // A name the workspace has earned. Dropped when it matches what the pane is
                     // already called — which is what happens the run after the captain adopts it,
                     // and is why adoption silences this without anything having to remember it.
@@ -918,6 +941,7 @@ pub fn view(repo: &Path, ts: u64, stale_secs: u64) -> serde_json::Value {
                         "summaryAgeSecs": summary_age,
                         "summaryVersion": version_of(&summary),
                         "actions": actions,
+                        "decision": decision,
                         "suggestedName": suggested,
                     })
                 }).collect::<Vec<_>>()).unwrap_or_default(),

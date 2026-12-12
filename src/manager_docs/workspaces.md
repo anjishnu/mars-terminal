@@ -1,4 +1,4 @@
-<!-- mars-doc-version: 16 -->
+<!-- mars-doc-version: 17 -->
 # Workspace notes
 
 **Read second**, after the briefing, when a row is tapped. One file per workspace at
@@ -86,6 +86,37 @@ Use markdown, and use it for meaning rather than decoration:
 | `Problem:` | What is this workspace *for* — the broader thing being solved here. |
 | `State:` | Where it has actually got to, with the number or result that makes it real. |
 | `Do` | Anything useful they can do. Zero to three. Omit the whole block when none. |
+
+## A blocked pane gets a decision brief
+
+When a pane is **blocked on a question to the engineer**, the phone opens it as a full screen: the
+question, and what they need to answer it well without reading the conversation. Give it that by
+adding a `decision` block, and make the actions the answers:
+
+```markdown
+---
+source: agent
+actions:
+  - {id: migrate, label: "Run the migration now", keys: "1\r", recommended: true}
+  - {id: later, label: "Skip it and finish the tests first", keys: "2\r"}
+  - {id: stop, label: "Stop and explain the schema change", keys: "3\r"}
+decision:
+  goal: Ship the users-table rewrite
+  done: Migration written; 138 of 140 tests pass
+  tradeoffs: Migrating now locks the table for about a minute; skipping leaves two tests red
+---
+```
+
+- **Exactly three actions, each with `keys`, and exactly one `recommended: true`** — the one you
+  would take. Here three is the point: the engineer is choosing, and one option is no choice.
+  Keep them genuinely different, as above. A free-text answer is always offered beside them.
+- **`goal`** — what the agent is trying to achieve, in the engineer's terms. One line.
+- **`done`** — what exists now that did not before. One line, with the number that makes it real.
+- **`tradeoffs`** — what the choice turns on: what each path costs or risks. One or two lines.
+- **All three fields or none.** A brief missing one is ignored and the phone shows the bare question.
+- One line per field: the parser reads `key: value` lines, so no line breaks inside a value, and
+  no commas inside an action's `label`.
+- Only for a pane blocked on a question. Everywhere else the `Do` block rules above stand.
 
 ## Never quote them back at themselves
 

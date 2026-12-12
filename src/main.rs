@@ -8017,6 +8017,22 @@ fi
             assert!(manager::suggested_rename_of_doc("terminal 3", "just prose").is_none());
         }
         {
+            // A blocked pane's decision brief, exactly as the contract shows it: three choices,
+            // one recommended, and the three fields behind them.
+            let doc = "---\nsource: agent\nactions:\n  - {id: keep, label: \"Keep the old schema\", keys: \"2\\r\"}\n  - {id: migrate, label: \"Run the migration\", keys: \"1\\r\", recommended: true}\n  - {id: stop, label: \"Stop and explain\", keys: \"3\\r\"}\ndecision:\n  goal: Ship the users table rewrite\n  done: Migration written; 138 of 140 tests pass\n  tradeoffs: Migrating now locks the table for about a minute\n---\n\nWaiting on a migration prompt.\n";
+            let (front, _) = manager::split_front(doc).expect("frontmatter");
+            let acts = manager::parse_actions(front);
+            assert_eq!(acts.len(), 3);
+            assert_eq!(acts.iter().filter(|a| a["recommended"] == true).count(), 1);
+            assert_eq!(acts[1]["id"], "migrate");
+            let d = manager::parse_decision(front).expect("decision");
+            assert_eq!(d["goal"], "Ship the users table rewrite");
+            assert_eq!(d["tradeoffs"], "Migrating now locks the table for about a minute");
+            // All three or nothing: a brief without its tradeoffs is not a decision screen.
+            assert!(manager::parse_decision("source: agent\ndecision:\n  goal: x\n  done: y\n").is_none());
+            assert!(manager::parse_decision("source: agent\n").is_none());
+        }
+        {
             // A workspace's identity must survive the process that minted it. `PaneId` cannot:
             // it is a counter from zero in each daemon, so after a reboot that drops a middle
             // workspace, everything filed under it belongs to somebody else.
