@@ -354,6 +354,12 @@ pub fn state_path() -> Option<std::path::PathBuf> {
     app_config_dir().map(|d| d.join("state.json"))
 }
 
+/// A speech key for Rover's talk slot (see `speech.rs`). Its own file, 0600, so the editor's
+/// settings can be shared or copied without carrying a key along.
+pub fn speech_json_path() -> Option<std::path::PathBuf> {
+    app_config_dir().map(|d| d.join("speech.json"))
+}
+
 /// The global MARS config file `~/.mars/config.json` (env overrides + theme).
 pub fn config_json_path() -> Option<std::path::PathBuf> {
     // The selfcheck points this at a scratch file: the model path is read from here on every
