@@ -1,4 +1,4 @@
-<!-- mars-doc-version: 17 -->
+<!-- mars-doc-version: 18 -->
 # Workspace notes
 
 **Read second**, after the briefing, when a row is tapped. One file per workspace at
@@ -117,6 +117,22 @@ decision:
 - One line per field: the parser reads `key: value` lines, so no line breaks inside a value, and
   no commas inside an action's `label`.
 - Only for a pane blocked on a question. Everywhere else the `Do` block rules above stand.
+
+## Keep `terms` for the recogniser
+
+When the captain talks to this workspace from the phone, a speech recogniser writes down what they
+said — and it gets exactly the words that matter here wrong: `serve.rs` becomes "serve dot RS",
+`BIN_MIRROR` becomes "bin mirror". Give it the words to expect, as one frontmatter line:
+
+```markdown
+terms: [serve.rs, BIN_MIRROR, cargo selfcheck, ngrok, Rover]
+```
+
+- **Words someone would say aloud about this pane**: file and function names, commands, flags,
+  branch and project names, product jargon. Not sentences, not paths, not secrets.
+- **Five to twenty, the most used first.** At most five words each. Rewrite it each run from what
+  the pane is doing now; drop words that have stopped coming up.
+- Keep it even when there is nothing to `Do` — it costs one line and the reader never sees it.
 
 ## Never quote them back at themselves
 

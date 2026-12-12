@@ -55,6 +55,7 @@ mod syntax;
 // compiled at all (no stub needed — its CLI arms print a rebuild hint instead).
 #[cfg(feature = "web")]
 mod serve;
+mod speech;
 mod worklog;
 mod tuning;
 mod ui;
@@ -1408,6 +1409,11 @@ fn selfcheck() -> Result<()> {
               "AWS_DEFAULT_REGION", "MARS_AZURE_DEPLOYMENT", "MARS_AZURE_API_VERSION"] {
         std::env::remove_var(v);
     }
+
+    // Pure, and first: the blocks below drive a live daemon, and one that fails there must not
+    // hide whether the speech key is kept privately.
+    speech::selfcheck()?;
+    println!("[selfcheck] speech keys + hints ....... PASS");
 
     let mut app = App::new(None)?;
     let mut term = Terminal::new(TestBackend::new(120, 40))?;
@@ -5051,7 +5057,7 @@ fi
         }
         assert_eq!(
             tiers::model_above("groq", "translate").as_deref(),
-            Some("llama-3.3-70b-versatile"),
+            Some("openai/gpt-oss-120b"),
             "mid-tier translate must escalate to groq high"
         );
         assert_eq!(
@@ -5111,6 +5117,14 @@ fi
         let old = r#"{"task_tier":{"ask":"high"},"tiers":{"groq":{"high":"llama-3.3-70b-versatile"}}}"#;
         let parsed: tiers::Tiers = serde_json::from_str(old).expect("old single-model format must still parse");
         assert_eq!(parsed.tiers["groq"]["high"], vec!["llama-3.3-70b-versatile".to_string()]);
+        // A file holding a retired ring (what a first run wrote out) keeps its own choice first,
+        // then gets the shipped models behind it, so fallback reaches one that is served.
+        let o = tiers::overlay(tiers::Tiers::default(), parsed);
+        let high = &o.tiers["groq"]["high"];
+        assert_eq!(high[0], "llama-3.3-70b-versatile", "the file's choice must stay first");
+        assert!(high.contains(&"openai/gpt-oss-120b".to_string()), "shipped models must follow a stale file");
+        assert_eq!(high.len(), 1 + tiers::Tiers::default().tiers["groq"]["high"].len(), "no duplicates");
+        assert!(o.task_tier.contains_key("translate"), "a partial file must not drop shipped tasks");
         println!("[selfcheck] cascade rotate+escalate .. PASS");
     }
 
@@ -5272,9 +5286,9 @@ fi
         }
         // The naming task tags must match the ring's keys, or tier routing
         // silently skips them (the bug this refactor caught).
-        assert_eq!(tiers::model_for("groq", "auto_name", "x"), "llama-3.1-8b-instant");
-        assert_eq!(tiers::model_for("groq", "name_session", "x"), "llama-3.1-8b-instant");
-        assert_eq!(tiers::model_for("groq", "mission", "x"), "llama-3.1-8b-instant");
+        assert_eq!(tiers::model_for("groq", "auto_name", "x"), "qwen/qwen3.8-27b");
+        assert_eq!(tiers::model_for("groq", "name_session", "x"), "qwen/qwen3.8-27b");
+        assert_eq!(tiers::model_for("groq", "mission", "x"), "qwen/qwen3.8-27b");
         // EVERY call-site tag routes: agent::TASKS ⊆ the default tier map, so a
         // tag rename can't silently fall through to the provider default model
         // again (the "shell"/"translate" bug, fixed 0.4).
@@ -5282,13 +5296,13 @@ fi
         for t in agent::TASKS {
             assert!(ring.task_tier.contains_key(*t), "task tag {t:?} is unmapped in tiers defaults");
         }
-        assert_eq!(tiers::model_for("groq", "translate", "x"), "qwen/qwen3.6-27b",
+        assert_eq!(tiers::model_for("groq", "translate", "x"), "qwen/qwen3.8-27b",
             "translate must route to the head of the mid tier");
         // In-tier fallback: each tier is a LIST, so a retired head has a live
         // successor before the call ever leaves the provider.
         assert!(tiers::models_for("groq", "translate", "x").len() >= 2,
             "groq mid tier must list fallback models, not a single point of failure");
-        assert_eq!(tiers::models_for("groq", "translate", "x")[0], "qwen/qwen3.6-27b");
+        assert_eq!(tiers::models_for("groq", "translate", "x")[0], "qwen/qwen3.8-27b");
         println!("[selfcheck] prompt templates ......... PASS");
     }
 
@@ -7253,7 +7267,7 @@ fi
         assert_eq!(worklog::load_goals("demo"), vec!["ship the overlay", "fix the OOM"], "goals round-trip");
         assert!(worklog::load_goals("other").is_empty(), "goals leaked across sessions");
         // Routes at the cheap tier; the tag is pinned in TASKS (checked in 29h).
-        assert_eq!(tiers::model_for("groq", "capture_goals", "x"), "llama-3.1-8b-instant",
+        assert_eq!(tiers::model_for("groq", "capture_goals", "x"), "qwen/qwen3.8-27b",
             "capture_goals must route to low");
         // The Goals event persists what the model returned.
         let mut app = App::new(None)?;

@@ -238,6 +238,20 @@ pub fn suggested_rename_of_doc(current: &str, doc: &str) -> Option<String> {
     suggested_rename(current, front_field(front, "suggested_name").as_deref())
 }
 
+/// The workspace's own words — identifiers, file names, commands, jargon — that the manager keeps
+/// in `terms:` so Rover's speech recogniser can be told to expect them. One line, comma-separated,
+/// brackets optional. Sanitising is the reader's (`speech::hints`); this only splits.
+pub fn terms_of_doc(doc: &str) -> Vec<String> {
+    let Some(raw) = split_front(doc).and_then(|(f, _)| front_field(f, "terms")) else { return Vec::new() };
+    raw.trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(|t| t.trim().trim_matches('"').trim().to_string())
+        .filter(|t| !t.is_empty())
+        .take(30)
+        .collect()
+}
+
 /// A suggested name fit to send to the phone, or nothing.
 ///
 /// This crosses a trust boundary that is easy to miss: the manager writes this field after reading

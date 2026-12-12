@@ -93,25 +93,11 @@ fn tiers_path() -> Option<std::path::PathBuf> {
 /// Load the ring, writing annotated defaults on first run so the file is
 /// discoverable and editable. Malformed/partial files fall back to defaults.
 pub fn load() -> Tiers {
-    let mut merged = Tiers::default();
+    let merged = Tiers::default();
     let Some(path) = tiers_path() else { return merged };
     if let Ok(s) = std::fs::read_to_string(&path) {
         if let Ok(t) = serde_json::from_str::<Tiers>(&s) {
-            // Overlay the file so an operator's edits win — but a partial or stale
-            // file must never DROP a mapping the defaults added. A task missing
-            // from an old file would otherwise fall through to the provider default
-            // model, which is exactly how a retired default silently broke every
-            // unmapped task (shift_brief / mission / capture_goals) for days.
-            for (task, tier) in t.task_tier {
-                merged.task_tier.insert(task, tier);
-            }
-            for (provider, tier_map) in t.tiers {
-                let entry = merged.tiers.entry(provider).or_default();
-                for (tier, models) in tier_map {
-                    entry.insert(tier, models);
-                }
-            }
-            return merged;
+            return overlay(merged, t);
         }
     }
     if !path.exists() {
@@ -120,6 +106,31 @@ pub fn load() -> Tiers {
         }
         if let Ok(json) = serde_json::to_string_pretty(&merged) {
             let _ = std::fs::write(&path, json);
+        }
+    }
+    merged
+}
+
+/// The file over the shipped ring, so an operator's edits win — but a partial or stale file
+/// must never DROP what the shipped ring has. A task missing from an old file would otherwise
+/// fall through to the provider default model, which is how a retired default silently broke
+/// every unmapped task (shift_brief / mission / capture_goals) for days. And since a first run
+/// writes the whole ring out, a file can hold a copy of models a provider has since retired
+/// (Groq dropped every Llama): each tier keeps the file's models first, then the shipped ones it
+/// lacks, so in-tier fallback still reaches a live model.
+pub fn overlay(mut merged: Tiers, file: Tiers) -> Tiers {
+    for (task, tier) in file.task_tier {
+        merged.task_tier.insert(task, tier);
+    }
+    for (provider, tier_map) in file.tiers {
+        let entry = merged.tiers.entry(provider).or_default();
+        for (tier, mut models) in tier_map {
+            for m in entry.remove(&tier).unwrap_or_default() {
+                if !models.contains(&m) {
+                    models.push(m);
+                }
+            }
+            entry.insert(tier, models);
         }
     }
     merged
