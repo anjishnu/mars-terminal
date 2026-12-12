@@ -3481,6 +3481,103 @@ fn handle_client_msg(
             let session_name = socket.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
             let _ = tx.send(manager_view_json(&want, &session_name));
         }
+        // Rover's speech key (see `speech.rs`). The key arrives once, in `speech.set`, and no
+        // reply carries it back — every answer is `speech_status`, built from what may be shown.
+        Some("speech.status") => {
+            let _ = tx.send(speech_status("connected", None));
+        }
+        Some("speech.clear") => {
+            if let Some(p) = crate::speech::store_path() {
+                crate::speech::clear_at(&p);
+            }
+            let _ = tx.send(speech_status("connected", None));
+        }
+        Some("speech.set") => {
+            let Some(provider) = v.get("provider").and_then(|x| x.as_str()).and_then(crate::speech::Provider::parse) else {
+                return;
+            };
+            // "Use the Groq key this machine already has": no key crosses the bridge at all.
+            let machine = v.get("source").and_then(|x| x.as_str()) == Some("machine");
+            let key = if machine {
+                crate::integration::groq_key().filter(|_| provider == crate::speech::Provider::Groq)
+            } else {
+                v.get("key").and_then(|x| x.as_str()).map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+            };
+            let account = v.get("account").and_then(|x| x.as_str()).map(|a| a.trim().to_string());
+            let Some(key) = key else {
+                let _ = tx.send(speech_status("error", Some("no key to check")));
+                return;
+            };
+            let _ = tx.send(speech_status("checking", None));
+            let tx2 = tx.clone();
+            thread::spawn(move || {
+                let msg = match crate::speech::check(provider, &key, account.as_deref()) {
+                    Ok(note) => {
+                        let saved = crate::speech::Saved {
+                            provider: provider.as_str().into(),
+                            key: (!machine).then_some(key),
+                            account: account.filter(|_| provider == crate::speech::Provider::Cloudflare),
+                            checked_ts: crate::worklog::now_secs(),
+                            note,
+                        };
+                        match crate::speech::store_path().map(|p| crate::speech::save_to(&p, &saved)) {
+                            Some(Ok(())) => speech_status("connected", None),
+                            _ => speech_status("error", Some("the key checked out but could not be saved on this machine")),
+                        }
+                    }
+                    Err(f) => speech_status("error", Some(&f.detail)),
+                };
+                let _ = tx2.send(msg);
+            });
+        }
+        Some("speech.transcribe") => {
+            let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let fail = |reason: &str, detail: &str| {
+                serde_json::json!({ "t": "speech.text", "id": id, "reason": reason, "error": detail }).to_string()
+            };
+            let Some(saved) = crate::speech::store_path().and_then(|p| crate::speech::load_from(&p)) else {
+                let _ = tx.send(fail("key", "no speech key on this machine"));
+                return;
+            };
+            if !llm_spend_allowed() {
+                let _ = tx.send(fail("limit", "this machine's per-minute ceiling"));
+                return;
+            }
+            use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+            let audio = match v.get("audio").and_then(|x| x.as_str()).map(|a| B64.decode(a)) {
+                // A minute of compressed speech is well under a megabyte; this is a ceiling, not a guess.
+                Some(Ok(a)) if !a.is_empty() && a.len() <= 12 << 20 => a,
+                _ => {
+                    let _ = tx.send(fail("provider", "the clip did not arrive whole"));
+                    return;
+                }
+            };
+            let mime = v.get("mime").and_then(|x| x.as_str()).unwrap_or("audio/webm").to_string();
+            // The workspace's words: the manager's `terms:` for it, then what is cheap to read here.
+            // `wid` is a path component, so it is held to the alphabet `new_wid` mints.
+            let wid = v.get("wid").and_then(|x| x.as_str()).filter(|w| {
+                !w.is_empty() && w.len() <= 80 && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            });
+            let session_name = socket.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            let terms = wid
+                .and_then(|w| {
+                    let dir = crate::manager::existing_session_dir_pub(&session_name)?;
+                    std::fs::read_to_string(dir.join("workspaces").join(format!("{w}.md"))).ok()
+                })
+                .map(|doc| crate::manager::terms_of_doc(&doc))
+                .unwrap_or_default();
+            let cwd = v.get("cwd").and_then(|x| x.as_str()).map(std::path::PathBuf::from).filter(|p| p.is_dir());
+            let tx2 = tx.clone();
+            thread::spawn(move || {
+                let local = cwd.map(|c| crate::speech::local_terms(&c)).unwrap_or_default();
+                let hints = crate::speech::hints(&terms, &local);
+                let msg = match crate::speech::transcribe(&saved, &audio, &mime, &hints) {
+                    Ok(text) => serde_json::json!({ "t": "speech.text", "id": id, "text": text }).to_string(),
+                    Err(f) => serde_json::json!({ "t": "speech.text", "id": id, "reason": f.reason, "error": f.detail }).to_string(),
+                };
+                let _ = tx2.send(msg);
+            });
+        }
         // The archive, read-only: what the manager said, kept, by day. The phone browses it —
         // old briefings, workspace notes and memos that have since been rewritten or pruned.
         Some("manager.archive") => {
@@ -4033,6 +4130,20 @@ fn agent_home_json() -> serde_json::Value {
     let owner = lock["owner"].as_str().unwrap_or_default().to_string();
     let session = session::socket_for_instance(&owner).map(|(name, _)| name);
     serde_json::json!({ "owner": owner, "session": session, "at_ts": lock["ts"] })
+}
+
+/// The speech key's state as the phone may see it: provider, when checked, whether this machine
+/// already has a Groq key — never the key.
+fn speech_status(state: &str, error: Option<&str>) -> String {
+    let saved = crate::speech::store_path().and_then(|p| crate::speech::load_from(&p));
+    #[allow(unused_mut)]
+    let mut v = crate::speech::status_json(saved.as_ref(), crate::integration::groq_key().is_some(), state, error);
+    // Named, so the phone can say where the key went: "Saved on studio, not on this phone."
+    #[cfg(feature = "ssh")]
+    {
+        v["machine"] = serde_json::json!(crate::sys::proc::hostname().map(|h| h.trim_end_matches(".local").to_string()));
+    }
+    v.to_string()
 }
 
 fn manager_view_json(want: &str, session: &str) -> String {

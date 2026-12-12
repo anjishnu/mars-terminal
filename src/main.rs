@@ -55,6 +55,7 @@ mod syntax;
 // compiled at all (no stub needed — its CLI arms print a rebuild hint instead).
 #[cfg(feature = "web")]
 mod serve;
+mod speech;
 mod worklog;
 mod tuning;
 mod ui;
@@ -1408,6 +1409,11 @@ fn selfcheck() -> Result<()> {
               "AWS_DEFAULT_REGION", "MARS_AZURE_DEPLOYMENT", "MARS_AZURE_API_VERSION"] {
         std::env::remove_var(v);
     }
+
+    // Pure, and first: the blocks below drive a live daemon, and one that fails there must not
+    // hide whether the speech key is kept privately.
+    speech::selfcheck()?;
+    println!("[selfcheck] speech keys + hints ....... PASS");
 
     let mut app = App::new(None)?;
     let mut term = Terminal::new(TestBackend::new(120, 40))?;
