@@ -81,6 +81,15 @@ pub fn groq_key() -> Option<String> {
         .filter(|k| !k.trim().is_empty())
 }
 
+/// Where `groq_key` finds it — never the key — so the phone and `mars speech` can say why the
+/// one-tap Groq link is offered or not.
+pub fn groq_key_from() -> Option<&'static str> {
+    if std::env::var("GROQ_API_KEY").is_ok_and(|k| !k.trim().is_empty()) {
+        return Some("GROQ_API_KEY");
+    }
+    agent_section()["groq_api_key"].as_str().filter(|k| !k.trim().is_empty()).map(|_| "mars setup")
+}
+
 /// Pure: the places a `claude` binary may be, in order: an explicit override, then PATH, then
 /// where Claude Code's own installers put it. A daemon started by launchd or systemd often has
 /// a PATH without `~/.local/bin`, so PATH alone would find it in a terminal and miss it there.

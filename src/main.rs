@@ -164,6 +164,8 @@ LLM DEBUG  (calibrate prompts / right-size models per call)
   mars theme [list|<name>]       list color themes, or switch (writes config)
   mars config                    show the global config (~/.mars/config.json)
   mars translate \"<english>\"     headless: English → one shell command (logs it)
+  mars speech [test]             what Rover's talk uses on this machine; `test`
+                                 asks the linked provider now and times it
   --memory none|history|docs|full  retrieval variant: history = your own commands
                                  for translate; docs = Mars's own docs for ask
 
@@ -464,6 +466,8 @@ fn main() -> Result<()> {
             let question: String = args.collect::<Vec<_>>().join(" ");
             return ask_cli(question);
         }
+        // Talk's speech key, checked from the machine itself.
+        Some("speech") => return speech_cli(args.next().as_deref() == Some("test")),
         // Headless shell-translation primitive — the eval harness drives this in
         // batch (with --llm-debug --memory <mode>) to measure Axis A.
         Some("translate") => {
@@ -1237,6 +1241,37 @@ fn main() -> Result<()> {
 
 /// Headless one-shot question through the real agent path (provider detection,
 /// registry context, RUN: parsing) — the live verification `--selfcheck` can't do.
+/// `mars speech [test]`: what Rover's talk would use here, and why the one-tap Groq link shows or
+/// not. Run in a shell, so it sees this shell's environment; the Mars serving the phone sees its own.
+fn speech_cli(test: bool) -> Result<()> {
+    println!("Mars {} · speech supported", env!("CARGO_PKG_VERSION"));
+    let saved = speech::store_path().and_then(|p| speech::load_from(&p));
+    match &saved {
+        Some(s) => {
+            let mins = worklog::now_secs().saturating_sub(s.checked_ts) / 60;
+            let how = if s.key.is_some() { "a pasted key" } else { "the Groq key Mars already has" };
+            println!("Linked for talk: {} ({how}), checked {mins} min ago", s.provider);
+        }
+        None => println!("Linked for talk: nothing — talk uses the phone's own recogniser"),
+    }
+    match integration::groq_key_from() {
+        Some(from) => println!("Groq key on this machine: found ({from}) — Rover offers it as one tap"),
+        None => println!(
+            "Groq key on this machine: not found — set GROQ_API_KEY where Mars starts, or run `mars setup`;\n  until then Rover's Speech settings show no one-tap Groq link"
+        ),
+    }
+    if test {
+        match &saved {
+            None => println!("Test: nothing linked to test"),
+            Some(s) => match speech::test_linked(s, integration::groq_key()) {
+                Ok((p, ms)) => println!("Test: {} answered in {ms} ms ✓", p.label()),
+                Err(f) => println!("Test: failed — {}", f.detail),
+            },
+        }
+    }
+    Ok(())
+}
+
 /// Headless shell-translation: `mars translate "<nl>"` → prints ONE command and
 /// logs the call (with the active memory variant). Used by the Python eval harness.
 fn translate_cli(request: String) -> Result<()> {
