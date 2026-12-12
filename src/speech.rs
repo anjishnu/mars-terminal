@@ -8,15 +8,17 @@
 //! is checked with the provider and kept in `speech.json` (0600). Nothing in this module ever puts
 //! it in a frame going back: the phone learns the provider, when it was checked, and words.
 //!
-//! Every provider is an upload after release, so all three fit one shape. Streaming (ElevenLabs'
-//! realtime API with single-use tokens) would be a second verb beside `transcribe`, not a change
-//! to this one.
+//! Every provider is an upload after release, so all three fit one shape. Cloudflare can also be
+//! streamed to WHILE talk is held (`live`, further down): a second verb beside `transcribe`, not a
+//! change to this one.
 
 // The bridge (`serve.rs`, behind `web`) is the only caller outside the selfcheck.
 #![cfg_attr(not(feature = "web"), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+#[cfg(feature = "web")]
+use std::{net::TcpStream, sync::mpsc, time::Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 
@@ -110,6 +112,8 @@ pub fn status_json(saved: Option<&Saved>, groq_from: Option<&str>, state: &str, 
         "note": saved.and_then(|s| s.note.clone()),
         "machineGroq": groq_from.is_some(),
         "groqFrom": groq_from,
+        // Whether this bridge can be streamed to while talk is held (`live`).
+        "live": p == Some(Provider::Cloudflare),
         // So the phone can tell "too old for this" from "not set up" without guessing.
         "version": env!("CARGO_PKG_VERSION"),
         "error": error,
@@ -119,13 +123,16 @@ pub fn status_json(saved: Option<&Saved>, groq_from: Option<&str>, state: &str, 
 /// Why a provider call failed, in the four words the phone has a line for.
 pub struct Failure {
     /// `key` (refused the key), `limit` (quota or rate), `offline` (never reached it), `provider`.
+    /// A live session has a fifth, `timeout`: one side went quiet.
     pub reason: &'static str,
     pub detail: String,
+    /// Cloudflare's free daily allowance is spent: the one `limit` that a minute's wait won't lift.
+    pub daily: bool,
 }
 
 impl Failure {
-    fn new(reason: &'static str, detail: impl Into<String>) -> Failure {
-        Failure { reason, detail: detail.into() }
+    pub fn new(reason: &'static str, detail: impl Into<String>) -> Failure {
+        Failure { reason, detail: detail.into(), daily: false }
     }
 }
 
@@ -464,6 +471,255 @@ fn git_branch(cwd: &Path) -> Option<String> {
     (!matches!(b, "main" | "master")).then(|| b.to_string())
 }
 
+// ── Live speech ─────────────────────────────────────────────────────────────────────────────────
+//
+// Cloudflare only. While talk is held the phone sends what the microphone hears, a chunk at a
+// time; a thread here relays it to Cloudflare's streaming recogniser over a WebSocket and relays
+// the words back as they arrive. The token goes into that one handshake's header and nowhere else.
+
+const LIVE_MODEL: &str = "@cf/deepgram/nova-3";
+/// The hint words ride in the handshake's request line, so they get a budget in bytes.
+const LIVE_URL_BYTES: usize = 2048;
+/// What the phone sends and Cloudflare is told to expect: 16-bit mono at 16 kHz.
+const LIVE_BYTES_PER_SEC: usize = 32_000;
+/// A chunk is a tenth of a second or so; two seconds is a phone catching up, more is not a chunk.
+const LIVE_CHUNK_BYTES: usize = 2 * LIVE_BYTES_PER_SEC;
+/// Talk is a sentence or two. A minute is the ceiling on what one press can spend.
+const LIVE_MAX_BYTES: usize = 60 * LIVE_BYTES_PER_SEC;
+
+/// Where a non-browser client reaches the streaming recogniser. Cloudflare documents this direct
+/// form for another of its WebSocket models and a Worker binding for this one, so this is the one
+/// place to change if the address is not what was inferred. The token is no part of it.
+fn live_url(account: &str, keyterms: &[String]) -> String {
+    let mut u = format!(
+        "wss://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{LIVE_MODEL}?encoding=linear16&sample_rate=16000&interim_results=true&smart_format=true"
+    );
+    for k in keyterms {
+        let escaped: String = k
+            .bytes()
+            .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+            .collect();
+        if u.len() + "&keyterm=".len() + escaped.len() > LIVE_URL_BYTES {
+            break;
+        }
+        u.push_str("&keyterm=");
+        u.push_str(&escaped);
+    }
+    u
+}
+
+/// The address to dial for a saved choice, and the token to present there. Live speech is
+/// Cloudflare's alone, so any other choice is `key`: there is no key here that could do it.
+fn live_target<'a>(saved: Option<&'a Saved>, hints: &[String]) -> Result<(String, &'a str), Failure> {
+    let s = saved
+        .filter(|s| s.provider == Provider::Cloudflare.as_str())
+        .ok_or_else(|| Failure::new("key", "live speech needs a Cloudflare key linked on this machine"))?;
+    match (s.account.as_deref().and_then(sane_account), s.key.as_deref()) {
+        (Some(account), Some(token)) => Ok((live_url(account, hints), token)),
+        _ => Err(Failure::new("key", "the saved Cloudflare token or account id is missing — link again")),
+    }
+}
+
+/// Everything heard so far in one live session: the stretches the recogniser has settled, then its
+/// current guess at the stretch it is still listening to, which the next frame replaces.
+#[derive(Default)]
+struct Heard {
+    settled: String,
+    interim: String,
+}
+
+impl Heard {
+    /// Take one frame from the recogniser; true when the words changed. Anything that is not a
+    /// result (metadata, an event this was not written for) is ignored.
+    fn take(&mut self, frame: &str) -> bool {
+        let v: serde_json::Value = serde_json::from_str(frame).unwrap_or_default();
+        let (Some("Results"), Some(t), Some(settled)) =
+            (v["type"].as_str(), v["channel"]["alternatives"][0]["transcript"].as_str(), v["is_final"].as_bool())
+        else {
+            return false;
+        };
+        let before = self.words();
+        self.interim.clear();
+        let into = if settled { &mut self.settled } else { &mut self.interim };
+        if !into.is_empty() && !t.trim().is_empty() {
+            into.push(' ');
+        }
+        into.push_str(t.trim());
+        self.words() != before
+    }
+
+    fn words(&self) -> String {
+        format!("{} {}", self.settled, self.interim).trim().to_string()
+    }
+}
+
+/// Why Cloudflare refused the handshake. Two of its refusals are both "not now" and the phone
+/// treats them differently — a spent daily allowance is over until tomorrow, a busy moment is
+/// worth another try — so each gets its own sentence, and only the first is `daily`.
+fn live_refusal(status: u16, body: &str) -> Failure {
+    let code = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| v["errors"][0]["code"].as_u64());
+    let said = || format!("HTTP {status}: {}", error_message(body));
+    match (code, status) {
+        (Some(3036), _) => Failure { daily: true, ..Failure::new("limit", "Cloudflare's free daily allowance is used up") },
+        (Some(3040), _) => Failure::new("limit", "Cloudflare is busy"),
+        (_, 401 | 403) => Failure::new("key", said()),
+        (_, 402 | 429) => Failure::new("limit", said()),
+        _ => Failure::new("provider", said()),
+    }
+}
+
+fn live_frame(id: &str, mut v: serde_json::Value) -> String {
+    v["t"] = "speech.live".into();
+    v["id"] = id.into();
+    v.to_string()
+}
+
+pub fn live_failed(id: &str, f: &Failure) -> String {
+    let mut v = serde_json::json!({ "state": "failed", "reason": f.reason, "error": f.detail });
+    if f.daily {
+        v["daily"] = true.into();
+    }
+    live_frame(id, v)
+}
+
+/// What the bridge hands a live session, in the order the phone sent it. The queue is also where
+/// audio waits while Cloudflare's connection is still opening, so nothing said early is lost.
+pub enum LiveIn {
+    /// A chunk of audio, still the base64 it crossed the bridge as.
+    Audio(String),
+    /// Talk was let go: flush, collect the last words, answer `done`.
+    Stop,
+    /// Abandoned: say nothing more. The bridge letting go of its end before `Stop` means the same.
+    Drop,
+}
+
+/// One live session, start to finish, on the thread it is called from. Every frame for the phone
+/// goes out on `out`, and a session that fails says so there.
+#[cfg(feature = "web")]
+pub fn live(saved: Option<&Saved>, id: &str, hints: &[String], rx: &mpsc::Receiver<LiveIn>, out: &mpsc::Sender<String>) {
+    let run = live_target(saved, hints).and_then(|(url, token)| live_session(&url, token, id, rx, out));
+    if let Err(f) = run {
+        let _ = out.send(live_failed(id, &f));
+    }
+}
+
+/// The session itself, with its address handed in so the selfcheck can stand in for Cloudflare.
+#[cfg(feature = "web")]
+fn live_session(url: &str, token: &str, id: &str, rx: &mpsc::Receiver<LiveIn>, out: &mpsc::Sender<String>) -> Result<(), Failure> {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    use std::net::ToSocketAddrs;
+    use tungstenite::{client::IntoClientRequest, Error as WsError, HandshakeError, Message};
+
+    // Nothing Cloudflare or the socket says reaches the phone with the token in it.
+    let scrub = |s: String| s.replace(token, "…");
+    let offline = |e: &dyn std::fmt::Display| Failure::new("offline", scrub(e.to_string()));
+    let connect = Duration::from_secs(4);
+    let mut quiet = Instant::now();
+
+    let mut req = url.into_client_request().map_err(|e| Failure::new("provider", scrub(e.to_string())))?;
+    let bearer = format!("Bearer {token}").parse().map_err(|_| Failure::new("key", "the saved token is not one a header can carry"))?;
+    req.headers_mut().insert("Authorization", bearer);
+    let host = req.uri().host().unwrap_or_default().to_string();
+    let port = req.uri().port_u16().unwrap_or(if req.uri().scheme_str() == Some("wss") { 443 } else { 80 });
+    let tcp = (host.as_str(), port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.find_map(|a| TcpStream::connect_timeout(&a, connect).ok()))
+        .ok_or_else(|| Failure::new("offline", "this machine could not reach Cloudflare"))?;
+    tcp.set_nodelay(true).ok();
+    tcp.set_read_timeout(Some(connect)).ok();
+    tcp.set_write_timeout(Some(connect)).ok();
+    // A second handle on the same socket. tungstenite takes the first and may put TLS around it;
+    // a timeout belongs to the socket, so this one can still shorten it once the handshake is done.
+    let socket = tcp.try_clone().map_err(|e| offline(&e))?;
+    let mut ws = match tungstenite::client_tls(req, tcp) {
+        Ok((ws, _)) => ws,
+        // A refusal is an HTTP answer where the upgrade should be. Its body is whatever arrived
+        // with the headers, which for a short JSON error is normally all of it.
+        Err(HandshakeError::Failure(WsError::Http(resp))) => {
+            let body = resp.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
+            let f = live_refusal(resp.status().as_u16(), &body);
+            return Err(Failure { detail: scrub(f.detail), ..f });
+        }
+        Err(HandshakeError::Interrupted(_)) => return Err(Failure::new("timeout", "Cloudflare did not answer in time")),
+        Err(HandshakeError::Failure(WsError::Io(e))) => return Err(offline(&e)),
+        Err(HandshakeError::Failure(e)) => return Err(Failure::new("provider", scrub(e.to_string()))),
+    };
+    // From here the thread alternates: send what the phone has queued, then listen briefly.
+    socket.set_read_timeout(Some(Duration::from_millis(20))).ok();
+
+    let say = |v: serde_json::Value| {
+        let _ = out.send(live_frame(id, v));
+    };
+    let mut heard = Heard::default();
+    let (mut opened, mut sent) = (false, 0usize);
+    // Set once the stream has been told to finish: how long to wait for Cloudflare's last words.
+    let mut closing: Option<Instant> = None;
+    loop {
+        loop {
+            let finish = match rx.try_recv() {
+                Ok(LiveIn::Audio(b64)) if closing.is_none() => {
+                    quiet = Instant::now();
+                    let pcm = B64
+                        .decode(&b64)
+                        .ok()
+                        .filter(|p| p.len() <= LIVE_CHUNK_BYTES)
+                        .ok_or_else(|| Failure::new("provider", "an audio chunk did not arrive whole"))?;
+                    sent += pcm.len();
+                    // Never an empty frame: Deepgram can take one for the end of the stream.
+                    if !pcm.is_empty() {
+                        ws.send(Message::Binary(pcm)).map_err(|e| offline(&e))?;
+                    }
+                    sent >= LIVE_MAX_BYTES
+                }
+                Ok(LiveIn::Audio(_)) => false,
+                Ok(LiveIn::Stop) => true,
+                Ok(LiveIn::Drop) => return Ok(()),
+                // Let go of before `Stop`, the session was replaced or its phone left. After it,
+                // the bridge has merely moved on and the last words are still owed.
+                Err(mpsc::TryRecvError::Disconnected) if closing.is_none() => return Ok(()),
+                Err(_) => break,
+            };
+            if finish && closing.is_none() {
+                // Deepgram's convention, and best effort: it sends what it still holds and closes.
+                // If it does not, the wait below ends and the words already here are the answer.
+                let _ = ws.send(Message::Text(r#"{"type":"CloseStream"}"#.into()));
+                closing = Some(Instant::now() + Duration::from_millis(1500));
+            }
+        }
+        // Said after the queue's first pass, so a session dropped while connecting says nothing.
+        if !opened {
+            opened = true;
+            say(serde_json::json!({ "state": "open" }));
+        }
+        if closing.is_none() && quiet.elapsed() >= Duration::from_secs(10) {
+            return Err(Failure::new("timeout", "no audio arrived for ten seconds"));
+        }
+        let over = match ws.read() {
+            Ok(Message::Text(t)) => {
+                if heard.take(&t) {
+                    say(serde_json::json!({ "words": heard.words() }));
+                }
+                false
+            }
+            Ok(Message::Close(why)) if closing.is_none() => {
+                let why: String = why.map(|c| c.reason.chars().take(160).collect()).unwrap_or_default();
+                return Err(Failure::new("provider", scrub(format!("Cloudflare closed the connection {why}").trim().to_string())));
+            }
+            Ok(Message::Close(_)) => true,
+            Ok(_) => false,
+            Err(WsError::Io(e)) if matches!(e.kind(), WouldBlock | TimedOut) => false,
+            Err(e) if closing.is_none() => return Err(offline(&e)),
+            Err(_) => true,
+        };
+        if over || closing.is_some_and(|until| Instant::now() >= until) {
+            break;
+        }
+    }
+    say(serde_json::json!({ "state": "done", "text": heard.words() }));
+    Ok(())
+}
+
 /// The headless checks for this module: the store, the hint trimming, and the request shapes.
 /// Pure — no provider is ever called.
 pub fn selfcheck() -> anyhow::Result<()> {
@@ -553,6 +809,44 @@ pub fn selfcheck() -> anyhow::Result<()> {
     assert_eq!(text_of(Provider::Cloudflare, r#"{"result":{"text":"hi"},"success":true}"#).as_deref(), Some("hi"));
     assert_eq!(eleven_note(r#"{"tier":"free","character_count":600,"character_limit":10000}"#).as_deref(), Some("free plan · 9400 credits left"));
 
+    // Live speech. Only a Cloudflare link can do it, and the status says so.
+    let cf = Saved { provider: "cloudflare".into(), account: Some("abc123".into()), ..saved.clone() };
+    assert!(status_json(Some(&cf), None, "connected", None)["live"] == true && status_json(Some(&saved), None, "connected", None)["live"] == false);
+    // The address: hint words escaped, the token nowhere in it, the account held to an id's alphabet.
+    let (url, token) = live_target(Some(&cf), &["serve.rs".into(), "cargo selfcheck".into()]).map_err(|f| anyhow::anyhow!(f.detail))?;
+    assert_eq!(
+        url,
+        "wss://api.cloudflare.com/client/v4/accounts/abc123/ai/run/@cf/deepgram/nova-3?encoding=linear16&sample_rate=16000&interim_results=true&smart_format=true&keyterm=serve.rs&keyterm=cargo%20selfcheck"
+    );
+    assert!(token == secret && !url.contains(secret), "the token went into the live address");
+    assert!(live_url("abc123", &hints(&many, &[])).len() <= LIVE_URL_BYTES);
+    let reason = |s: Option<&Saved>| live_target(s, &[]).err().map(|f| f.reason);
+    assert_eq!(reason(Some(&Saved { account: Some("abc/../x".into()), ..cf.clone() })), Some("key"));
+    assert_eq!(reason(Some(&saved)), Some("key"), "live speech was offered on a Groq key");
+    assert_eq!(reason(None), Some("key"));
+    // The words: an interim is replaced by the next frame, a settled stretch stays.
+    let result = |t: &str, settled: bool| {
+        serde_json::json!({ "type": "Results", "channel": { "alternatives": [{ "transcript": t }] }, "is_final": settled }).to_string()
+    };
+    let mut heard = Heard::default();
+    assert!(heard.take(&result("open serve", false)) && heard.words() == "open serve");
+    assert!(heard.take(&result("open serve.rs", false)) && heard.words() == "open serve.rs");
+    assert!(heard.take(&result("Open serve.rs.", true)) && heard.words() == "Open serve.rs.");
+    assert!(heard.take(&result("and fix", false)) && heard.words() == "Open serve.rs. and fix");
+    assert!(!heard.take(&result("and fix", false)), "an unchanged interim was reported as new words");
+    assert!(heard.take(&result("And fix it.", true)) && heard.words() == "Open serve.rs. And fix it.");
+    assert!(!heard.take(r#"{"type":"Metadata","duration":2.1}"#) && !heard.take("not json") && !heard.take(&result("", true)));
+    // The refusals: both limits are `limit`, each says which, and only the daily one is `daily`.
+    let spent = live_refusal(429, r#"{"errors":[{"code":3036,"message":"You have used up your daily free allocation of 10,000 neurons"}]}"#);
+    let busy = live_refusal(429, r#"{"errors":[{"code":3040,"message":"Capacity temporarily exceeded"}]}"#);
+    assert!(spent.reason == "limit" && spent.daily && spent.detail.contains("daily allowance"));
+    assert!(busy.reason == "limit" && !busy.daily && busy.detail.contains("busy"));
+    assert!(live_failed("a1", &spent).contains("\"daily\":true") && !live_failed("a1", &busy).contains("daily"));
+    assert_eq!(live_refusal(401, r#"{"errors":[{"code":10000,"message":"Authentication error"}]}"#).reason, "key");
+    assert_eq!(live_refusal(403, "").reason, "key");
+    assert_eq!(live_refusal(429, "").reason, "limit");
+    assert_eq!(live_refusal(500, "oops").reason, "provider");
+
     // A real HTTP exchange against a local stub: a refused key is `key`, and the detail never
     // carries the key even when the provider echoes it.
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -576,5 +870,97 @@ pub fn selfcheck() -> anyhow::Result<()> {
         Ok(_) => panic!("a 401 was taken for success"),
     }
     let _ = stub.join();
+    Ok(())
+}
+
+/// A live session's plumbing, run against stand-ins on this machine. NOT evidence that Cloudflare
+/// works: no request leaves 127.0.0.1, and the stand-in speaks plain `ws://` and only the frames
+/// Cloudflare's documentation describes. What it does show is ours — audio queued before the
+/// socket opened goes out first and in order, the token travels in the header, and the phone is
+/// told `open`, then the words as they change, then `done`.
+#[cfg(feature = "web")]
+pub fn live_selfcheck() -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+    use tungstenite::Message;
+    let secret = "cf-selfcheck-not-a-real-token";
+    let result = |t: &str, settled: bool| {
+        Message::Text(serde_json::json!({ "type": "Results", "channel": { "alternatives": [{ "transcript": t }] }, "is_final": settled }).to_string())
+    };
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let stand_in = std::thread::spawn(move || -> anyhow::Result<(String, Vec<u8>)> {
+        let mut auth = String::new();
+        let mut ws = tungstenite::accept_hdr(listener.accept()?.0, |req: &tungstenite::handshake::server::Request, resp| {
+            auth = req.headers().get("Authorization").and_then(|h| h.to_str().ok()).unwrap_or_default().to_string();
+            Ok(resp)
+        })
+        .map_err(|e| anyhow::anyhow!("the stand-in's handshake failed: {e}"))?;
+        let mut audio = Vec::new();
+        loop {
+            match ws.read()? {
+                Message::Binary(b) => audio.extend_from_slice(&b),
+                Message::Text(t) if t.contains("CloseStream") => break,
+                _ => {}
+            }
+        }
+        for m in [result("open serve", false), result("open serve.rs", false), result("Open serve.rs.", true)] {
+            ws.send(m)?;
+        }
+        ws.close(None)?;
+        while ws.read().is_ok() {}
+        Ok((auth, audio))
+    });
+    let (to_session, queue) = mpsc::channel();
+    let (out, frames) = mpsc::channel();
+    // All of it queued before the session has a socket, which is how a short press arrives.
+    for m in [LiveIn::Audio(B64.encode([1u8, 2, 3, 4])), LiveIn::Audio(B64.encode([5u8, 6])), LiveIn::Stop] {
+        to_session.send(m)?;
+    }
+    let url = format!("ws://{addr}/client/v4/accounts/abc123/ai/run/{LIVE_MODEL}?encoding=linear16");
+    live_session(&url, secret, "a1", &queue, &out).map_err(|f| anyhow::anyhow!("the live session failed: {}", f.detail))?;
+    let (auth, audio) = stand_in.join().map_err(|_| anyhow::anyhow!("the stand-in panicked"))??;
+    assert_eq!(auth, format!("Bearer {secret}"));
+    assert_eq!(audio, [1, 2, 3, 4, 5, 6], "audio queued before the socket opened was lost or reordered");
+    let got: Vec<serde_json::Value> = frames.try_iter().map(|f| serde_json::from_str(&f).unwrap_or_default()).collect();
+    let want = [
+        serde_json::json!({ "t": "speech.live", "id": "a1", "state": "open" }),
+        serde_json::json!({ "t": "speech.live", "id": "a1", "words": "open serve" }),
+        serde_json::json!({ "t": "speech.live", "id": "a1", "words": "open serve.rs" }),
+        serde_json::json!({ "t": "speech.live", "id": "a1", "words": "Open serve.rs." }),
+        serde_json::json!({ "t": "speech.live", "id": "a1", "state": "done", "text": "Open serve.rs." }),
+    ];
+    assert!(got == want, "the live frames were {got:?}");
+
+    // A refusal is an HTTP answer to the handshake. It must come out as the phone's reason, with
+    // the token cut from the detail even if the far side echoes it.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let stub = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let body = format!("{{\"errors\":[{{\"code\":10000,\"message\":\"Authentication error {secret}\"}}]}}");
+            let _ = write!(s, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let (_to_session, queue) = mpsc::channel();
+    match live_session(&format!("ws://{addr}/"), secret, "a2", &queue, &out) {
+        Err(f) => {
+            assert_eq!(f.reason, "key");
+            assert!(f.detail.contains("Authentication error") && !f.detail.contains(secret), "detail: {}", f.detail);
+        }
+        Ok(()) => panic!("a refused handshake was taken for a session"),
+    }
+    let _ = stub.join();
+
+    // `wss://` at a port that hangs up: the TLS side is built and used, and failing is a reason
+    // the phone has a line for rather than a panic.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let stub = std::thread::spawn(move || drop(listener.accept()));
+    assert_eq!(live_session(&format!("wss://{addr}/"), secret, "a3", &queue, &out).err().map(|f| f.reason), Some("offline"));
+    let _ = stub.join();
+    assert!(frames.try_iter().next().is_none(), "a session that never opened sent the phone a frame");
     Ok(())
 }

@@ -92,3 +92,13 @@ failure smells like encoding rather than logic.
 - DETECT: after any build you intend to verify behaviour against, check CONTENT not exit code —
   `strings target/debug/mars | grep -c '<a string from the edit>'` with a control string. This is
   the same probe as the install check above; use it for both.
+
+## GOTCHA: two worktrees, one `CARGO_TARGET_DIR` (2026-12-12)
+- Building a second worktree of this repo into the same target dir is the stale-fingerprint trap
+  again: `cargo build` said "Finished in 1.1s" with no Compiling line and left the OTHER
+  worktree's binary in `target/debug/mars`. A before/after comparison built that way compares a
+  binary with itself. `cargo clean -p mars-terminal` before each switch, and the `strings` probe
+  above on every binary you copy out.
+- A scratch `HOME` with no `.zshrc` fails the selfcheck at "a clean exit did not close its pane"
+  (37 PASS, then a panic) on unmodified main too: zsh's first-run prompt swallows the typed
+  `exit`. `touch $HOME/.zshrc` in the scratch home and the whole suite passes.

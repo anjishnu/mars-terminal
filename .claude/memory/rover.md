@@ -265,3 +265,23 @@ Rover is the semantics-first mobile client (see `design_ideas/rover-brand.md`,
   daemon, but `mars kill <s>` ends the session WITHOUT ending that bridge or its ngrok child —
   both keep running (and keep the account's agent slot + the pinned domain) until killed by pid.
   `killpg` on the bridge's pgid fails with EPERM; a plain `kill <bridge pid> <ngrok pid>` works.
+
+## Live speech — the bridge streams talk to Cloudflare (2026-12)
+- `speech.live.{start,audio,stop,drop}` (serve.rs) feed one thread per session (`speech::live`),
+  which owns a blocking tungstenite CLIENT to Cloudflare's Nova-3 and sends every `speech.live`
+  frame itself. The session's `mpsc` queue is also the buffer for audio that arrives before the
+  socket opens. `speech.status` says `live: true` only when the linked provider is Cloudflare.
+- **NOT YET PROVEN AGAINST CLOUDFLARE.** The direct `wss://api.cloudflare.com/…/ai/run/@cf/deepgram/nova-3`
+  address is inferred from the docs of another model; nova-3's own examples use a Worker binding
+  or AI Gateway. `speech::live_url` is the one place to change. The selfcheck's stand-in is plain
+  `ws://` on 127.0.0.1 and shows only our plumbing.
+- `wss://` is tungstenite's `rustls-tls-webpki-roots`, which enables NO rustls crypto provider.
+  It works because ureq turns on rustls' `ring`; change ureq's TLS and `ClientConfig::builder()`
+  panics at the first live session. The selfcheck dials `wss://127.0.0.1` so that shows up there.
+- A refused handshake's JSON body is only what tungstenite had read together with the headers
+  (`Error::Http`'s body is the read buffer's tail). If Cloudflare ever sends it in a later TLS
+  record, a 429 still reads as `limit` but which limit (3036 daily / 3040 busy) is lost. Forks
+  not taken: own the TLS stream (a direct rustls dependency) and read `Content-Length` bytes after
+  the failure; or ask the REST endpoint with ureq when a 429 arrives bare.
+- No way to run the bridge's `speech.live.*` arms end to end without dialing Cloudflare: the
+  address is not configurable on purpose (a knob that redirects it would redirect the token).
