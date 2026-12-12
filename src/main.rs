@@ -5111,6 +5111,14 @@ fi
         let old = r#"{"task_tier":{"ask":"high"},"tiers":{"groq":{"high":"llama-3.3-70b-versatile"}}}"#;
         let parsed: tiers::Tiers = serde_json::from_str(old).expect("old single-model format must still parse");
         assert_eq!(parsed.tiers["groq"]["high"], vec!["llama-3.3-70b-versatile".to_string()]);
+        // A file holding a retired ring (what a first run wrote out) keeps its own choice first,
+        // then gets the shipped models behind it, so fallback reaches one that is served.
+        let o = tiers::overlay(tiers::Tiers::default(), parsed);
+        let high = &o.tiers["groq"]["high"];
+        assert_eq!(high[0], "llama-3.3-70b-versatile", "the file's choice must stay first");
+        assert!(high.contains(&"openai/gpt-oss-120b".to_string()), "shipped models must follow a stale file");
+        assert_eq!(high.len(), 1 + tiers::Tiers::default().tiers["groq"]["high"].len(), "no duplicates");
+        assert!(o.task_tier.contains_key("translate"), "a partial file must not drop shipped tasks");
         println!("[selfcheck] cascade rotate+escalate .. PASS");
     }
 
