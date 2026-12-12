@@ -3530,6 +3530,22 @@ fn handle_client_msg(
                 let _ = tx2.send(msg);
             });
         }
+        // "Test" on the phone: ask the linked provider now and say how long it took.
+        Some("speech.test") => {
+            let Some(saved) = crate::speech::store_path().and_then(|p| crate::speech::load_from(&p)) else {
+                let _ = tx.send(speech_status("error", Some("no speech key is linked on this machine")));
+                return;
+            };
+            let tx2 = tx.clone();
+            thread::spawn(move || {
+                let mut v = speech_status_value("connected", None);
+                v["test"] = match crate::speech::test_linked(&saved, crate::integration::groq_key()) {
+                    Ok((_, ms)) => serde_json::json!({ "ok": true, "ms": ms as u64 }),
+                    Err(f) => serde_json::json!({ "ok": false, "error": f.detail }),
+                };
+                let _ = tx2.send(v.to_string());
+            });
+        }
         Some("speech.transcribe") => {
             let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let fail = |reason: &str, detail: &str| {
@@ -4135,15 +4151,19 @@ fn agent_home_json() -> serde_json::Value {
 /// The speech key's state as the phone may see it: provider, when checked, whether this machine
 /// already has a Groq key — never the key.
 fn speech_status(state: &str, error: Option<&str>) -> String {
+    speech_status_value(state, error).to_string()
+}
+
+fn speech_status_value(state: &str, error: Option<&str>) -> serde_json::Value {
     let saved = crate::speech::store_path().and_then(|p| crate::speech::load_from(&p));
     #[allow(unused_mut)]
-    let mut v = crate::speech::status_json(saved.as_ref(), crate::integration::groq_key().is_some(), state, error);
+    let mut v = crate::speech::status_json(saved.as_ref(), crate::integration::groq_key_from(), state, error);
     // Named, so the phone can say where the key went: "Saved on studio, not on this phone."
     #[cfg(feature = "ssh")]
     {
         v["machine"] = serde_json::json!(crate::sys::proc::hostname().map(|h| h.trim_end_matches(".local").to_string()));
     }
-    v.to_string()
+    v
 }
 
 fn manager_view_json(want: &str, session: &str) -> String {

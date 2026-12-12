@@ -97,7 +97,8 @@ pub fn clear_at(path: &Path) {
 
 /// What the phone may know. Built field by field from `Saved` — never by serialising it — so a
 /// field added to the file later cannot reach the phone by accident.
-pub fn status_json(saved: Option<&Saved>, machine_groq: bool, state: &str, error: Option<&str>) -> serde_json::Value {
+/// `groq_from` is where this machine's own Groq key was found, if anywhere (`groq_key_from`).
+pub fn status_json(saved: Option<&Saved>, groq_from: Option<&str>, state: &str, error: Option<&str>) -> serde_json::Value {
     let p = saved.and_then(|s| Provider::parse(&s.provider));
     serde_json::json!({
         "t": "speech",
@@ -107,7 +108,10 @@ pub fn status_json(saved: Option<&Saved>, machine_groq: bool, state: &str, error
         "source": saved.map(|s| if s.key.is_some() { "pasted" } else { "machine" }),
         "checkedTs": saved.map(|s| s.checked_ts),
         "note": saved.and_then(|s| s.note.clone()),
-        "machineGroq": machine_groq,
+        "machineGroq": groq_from.is_some(),
+        "groqFrom": groq_from,
+        // So the phone can tell "too old for this" from "not set up" without guessing.
+        "version": env!("CARGO_PKG_VERSION"),
         "error": error,
     })
 }
@@ -327,6 +331,20 @@ pub fn eleven_note(body: &str) -> Option<String> {
 }
 
 /// Check a key with its provider. Ok carries the note worth showing, if the check learned one.
+/// Ask the linked provider again, now, and time it: what "Test" on the phone and `mars speech test`
+/// run. The key is the saved one, or the machine's Groq key when that is what was linked.
+pub fn test_linked(saved: &Saved, machine_groq: Option<String>) -> Result<(Provider, u128), Failure> {
+    let p = Provider::parse(&saved.provider).ok_or_else(|| Failure::new("key", "the saved provider is not one Mars knows"))?;
+    let key = saved
+        .key
+        .clone()
+        .or(machine_groq.filter(|_| p == Provider::Groq))
+        .ok_or_else(|| Failure::new("key", "the Groq key this machine had is gone — link again"))?;
+    let t = std::time::Instant::now();
+    check(p, &key, saved.account.as_deref())?;
+    Ok((p, t.elapsed().as_millis()))
+}
+
 pub fn check(p: Provider, key: &str, account: Option<&str>) -> Result<Option<String>, Failure> {
     let t = Duration::from_secs(15);
     match p {
@@ -464,11 +482,15 @@ pub fn selfcheck() -> anyhow::Result<()> {
         assert_eq!(crate::sys::fsperm::mode(&path), Some(0o600), "speech.json is readable by others");
     }
     assert!(load_from(&path).as_ref() == Some(&saved), "speech.json did not round-trip");
-    let status = status_json(load_from(&path).as_ref(), false, "connected", None).to_string();
+    let status = status_json(load_from(&path).as_ref(), None, "connected", None).to_string();
     assert!(!status.contains(secret), "the speech key reached a frame meant for the phone");
     assert!(status.contains("\"provider\":\"groq\"") && status.contains("\"source\":\"pasted\""));
     let machine = Saved { key: None, ..saved.clone() };
-    assert!(status_json(Some(&machine), true, "connected", None).to_string().contains("\"source\":\"machine\""));
+    let with_groq = status_json(Some(&machine), Some("GROQ_API_KEY"), "connected", None);
+    assert!(with_groq["source"] == "machine" && with_groq["machineGroq"] == true && with_groq["groqFrom"] == "GROQ_API_KEY");
+    assert_eq!(with_groq["version"], env!("CARGO_PKG_VERSION"), "the phone can't tell an old Mars from an unset one");
+    let gone = test_linked(&machine, None).err().map(|f| f.reason);
+    assert_eq!(gone, Some("key"), "a machine link with no machine key must say so, not call out");
     clear_at(&path);
     assert!(load_from(&path).is_none(), "clearing left the key behind");
     std::fs::write(&path, r#"{"provider":"nope","checked_ts":1}"#)?;
