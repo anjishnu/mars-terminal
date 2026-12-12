@@ -4136,7 +4136,14 @@ fn agent_home_json() -> serde_json::Value {
 /// already has a Groq key — never the key.
 fn speech_status(state: &str, error: Option<&str>) -> String {
     let saved = crate::speech::store_path().and_then(|p| crate::speech::load_from(&p));
-    crate::speech::status_json(saved.as_ref(), crate::integration::groq_key().is_some(), state, error).to_string()
+    #[allow(unused_mut)]
+    let mut v = crate::speech::status_json(saved.as_ref(), crate::integration::groq_key().is_some(), state, error);
+    // Named, so the phone can say where the key went: "Saved on studio, not on this phone."
+    #[cfg(feature = "ssh")]
+    {
+        v["machine"] = serde_json::json!(crate::sys::proc::hostname().map(|h| h.trim_end_matches(".local").to_string()));
+    }
+    v.to_string()
 }
 
 fn manager_view_json(want: &str, session: &str) -> String {
