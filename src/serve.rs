@@ -2616,6 +2616,9 @@ fn bridge_ws(stream: TcpStream, socket: &std::path::Path) -> Result<()> {
     // overtake the frames drawn at the old size, and an ack the frame before the one it answers.
     let (btx, brx) = mpsc::channel::<MirrorOut>();
     let mut mirror = MirrorLink::default();
+    // This phone's live speech session, if it is holding talk: its id and the queue its thread
+    // reads. One at a time, and gone with the connection.
+    let mut live: LiveSpeech = None;
     // A clone for async results (the LLM proxy) pushed from the inbound handler.
     let action_tx = tx.clone();
     let reader_stream = daemon.try_clone()?;
@@ -2786,10 +2789,10 @@ fn bridge_ws(stream: TcpStream, socket: &std::path::Path) -> Result<()> {
         // Read one inbound WS message (times out via the socket read timeout).
         match ws.read() {
             Ok(Message::Text(txt)) => {
-                handle_client_msg(&mut writer, &action_tx, &btx, &mut mirror, client_bin, socket, &txt);
+                handle_client_msg(&mut writer, &action_tx, &btx, &mut mirror, &mut live, client_bin, socket, &txt);
             }
             Ok(Message::Binary(b)) => {
-                handle_client_msg(&mut writer, &action_tx, &btx, &mut mirror, client_bin, socket, &String::from_utf8_lossy(&b));
+                handle_client_msg(&mut writer, &action_tx, &btx, &mut mirror, &mut live, client_bin, socket, &String::from_utf8_lossy(&b));
             }
             Ok(Message::Close(_)) => break,
             Ok(_) => {}
@@ -2976,11 +2979,14 @@ impl Drop for MirrorLink {
     }
 }
 
+type LiveSpeech = Option<(String, mpsc::Sender<crate::speech::LiveIn>)>;
+
 fn handle_client_msg(
     writer: &mut impl Write,
     tx: &mpsc::Sender<String>,
     btx: &mpsc::Sender<MirrorOut>,
     mirror: &mut MirrorLink,
+    live: &mut LiveSpeech,
     bin: bool,
     socket: &std::path::Path,
     txt: &str,
@@ -3569,20 +3575,7 @@ fn handle_client_msg(
                 }
             };
             let mime = v.get("mime").and_then(|x| x.as_str()).unwrap_or("audio/webm").to_string();
-            // The workspace's words: the manager's `terms:` for it, then what is cheap to read here.
-            // `wid` is a path component, so it is held to the alphabet `new_wid` mints.
-            let wid = v.get("wid").and_then(|x| x.as_str()).filter(|w| {
-                !w.is_empty() && w.len() <= 80 && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            });
-            let session_name = socket.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-            let terms = wid
-                .and_then(|w| {
-                    let dir = crate::manager::existing_session_dir_pub(&session_name)?;
-                    std::fs::read_to_string(dir.join("workspaces").join(format!("{w}.md"))).ok()
-                })
-                .map(|doc| crate::manager::terms_of_doc(&doc))
-                .unwrap_or_default();
-            let cwd = v.get("cwd").and_then(|x| x.as_str()).map(std::path::PathBuf::from).filter(|p| p.is_dir());
+            let (terms, cwd) = speech_words(&v, socket);
             let tx2 = tx.clone();
             thread::spawn(move || {
                 let local = cwd.map(|c| crate::speech::local_terms(&c)).unwrap_or_default();
@@ -3592,6 +3585,40 @@ fn handle_client_msg(
                     Err(f) => serde_json::json!({ "t": "speech.text", "id": id, "reason": f.reason, "error": f.detail }).to_string(),
                 };
                 let _ = tx2.send(msg);
+            });
+        }
+        // Live speech (see `speech.rs`): the phone sends what it hears while talk is held, and the
+        // words come back as Cloudflare settles them. The session's thread owns Cloudflare's
+        // socket and sends every `speech.live` frame itself; this only starts it and feeds it.
+        Some("speech.live.start") => {
+            let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            // One at a time. Letting go of the old session's queue is how it learns it was replaced.
+            *live = None;
+            if !llm_spend_allowed() {
+                let f = crate::speech::Failure::new("limit", "this machine's per-minute ceiling");
+                let _ = tx.send(crate::speech::live_failed(&id, &f));
+                return;
+            }
+            let (terms, cwd) = speech_words(&v, socket);
+            let (to_session, queue) = mpsc::channel();
+            *live = Some((id.clone(), to_session));
+            let tx2 = tx.clone();
+            thread::spawn(move || {
+                let saved = crate::speech::store_path().and_then(|p| crate::speech::load_from(&p));
+                let local = cwd.map(|c| crate::speech::local_terms(&c)).unwrap_or_default();
+                crate::speech::live(saved.as_ref(), &id, &crate::speech::hints(&terms, &local), &queue, &tx2);
+            });
+        }
+        Some(t @ ("speech.live.audio" | "speech.live.stop" | "speech.live.drop")) => {
+            let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            // A frame for a session that was replaced, or never started, has nowhere to go.
+            let Some((_, to_session)) = live.as_ref().filter(|(current, _)| current == id) else {
+                return;
+            };
+            let _ = to_session.send(match t {
+                "speech.live.audio" => crate::speech::LiveIn::Audio(v.get("pcm").and_then(|x| x.as_str()).unwrap_or("").to_string()),
+                "speech.live.stop" => crate::speech::LiveIn::Stop,
+                _ => crate::speech::LiveIn::Drop,
             });
         }
         // The archive, read-only: what the manager said, kept, by day. The phone browses it —
@@ -4028,6 +4055,14 @@ pub fn resolve_path_in_for_test(base: Option<&std::path::Path>, raw: &str) -> st
 pub fn manager_view_for_test(want: &str, session: &str) -> String {
     manager_view_json(want, session)
 }
+/// What the bridge answers one frame from a phone, for the selfcheck: live speech is answered
+/// from a thread this starts, and nothing else walks that path without Cloudflare at the far end.
+pub fn client_reply_for_test(frame: &str) -> Option<String> {
+    let (tx, rx) = mpsc::channel();
+    let (btx, _) = mpsc::channel();
+    handle_client_msg(&mut std::io::sink(), &tx, &btx, &mut MirrorLink::default(), &mut None, false, Path::new("selfcheck"), frame);
+    rx.recv_timeout(Duration::from_secs(5)).ok()
+}
 pub fn fs_home_for_test() -> PathBuf {
     fs_home()
 }
@@ -4152,6 +4187,25 @@ fn agent_home_json() -> serde_json::Value {
 /// already has a Groq key — never the key.
 fn speech_status(state: &str, error: Option<&str>) -> String {
     speech_status_value(state, error).to_string()
+}
+
+/// The workspace's words for a speech request: the manager's `terms:` for it, and the directory
+/// whose cheap facts (`speech::local_terms`) the caller reads on its own thread.
+fn speech_words(v: &serde_json::Value, socket: &Path) -> (Vec<String>, Option<PathBuf>) {
+    // `wid` is a path component, so it is held to the alphabet `new_wid` mints.
+    let wid = v.get("wid").and_then(|x| x.as_str()).filter(|w| {
+        !w.is_empty() && w.len() <= 80 && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    });
+    let session_name = socket.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+    let terms = wid
+        .and_then(|w| {
+            let dir = crate::manager::existing_session_dir_pub(&session_name)?;
+            std::fs::read_to_string(dir.join("workspaces").join(format!("{w}.md"))).ok()
+        })
+        .map(|doc| crate::manager::terms_of_doc(&doc))
+        .unwrap_or_default();
+    let cwd = v.get("cwd").and_then(|x| x.as_str()).map(PathBuf::from).filter(|p| p.is_dir());
+    (terms, cwd)
 }
 
 fn speech_status_value(state: &str, error: Option<&str>) -> serde_json::Value {

@@ -1449,6 +1449,20 @@ fn selfcheck() -> Result<()> {
     // hide whether the speech key is kept privately.
     speech::selfcheck()?;
     println!("[selfcheck] speech keys + hints ....... PASS");
+    #[cfg(feature = "web")]
+    {
+        speech::live_selfcheck()?;
+        // The bridge's half, as far as it goes with no Cloudflare: nothing is linked in this
+        // config, so a start must come back from its session thread refused as `key`.
+        let refused: serde_json::Value = serve::client_reply_for_test(r#"{"t":"speech.live.start","id":"s1"}"#)
+            .and_then(|f| serde_json::from_str(&f).ok())
+            .unwrap_or_default();
+        assert!(
+            refused["t"] == "speech.live" && refused["id"] == "s1" && refused["state"] == "failed" && refused["reason"] == "key",
+            "a live session with no Cloudflare key was not refused as `key`: {refused}"
+        );
+        println!("[selfcheck] live speech, local stand-in  PASS");
+    }
 
     let mut app = App::new(None)?;
     let mut term = Terminal::new(TestBackend::new(120, 40))?;

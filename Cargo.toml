@@ -71,7 +71,10 @@ termimad = "0.35"
 
 # Rover bridge (optional, gated by `web`): a synchronous WebSocket server matching the
 # codebase's thread-per-connection model, and a pure-Rust QR encoder for `mars qr`.
-tungstenite = { version = "0.24", optional = true }
+# The bridge is also a WebSocket CLIENT, of Cloudflare's streaming recogniser (`speech.rs`), and
+# that is `wss://`: rustls with the bundled roots, pure Rust like ureq's TLS. tungstenite turns on
+# no rustls crypto provider of its own — the one it finds is the `ring` that ureq already enables.
+tungstenite = { version = "0.24", optional = true, features = ["rustls-tls-webpki-roots"] }
 qrcodegen = { version = "1.8", optional = true }
 
 # Platform-specific: reached ONLY through `src/sys/` (the platform abstraction
