@@ -3482,6 +3482,45 @@ fn handle_client_msg(
             };
             let _ = tx.send(reply.to_string());
         }
+        // WHAT WAS ASKED AND SAID, A TURN AT A TIME. `agent.timeline` is a window on the end of
+        // the file, measured in bytes and re-read on every poll: the right shape for watching an
+        // agent work and the wrong one for reading back, because tool output is nearly all of the
+        // bytes and the window holds a turn or two. This is asked for in turns, answered once,
+        // and says where to ask from next.
+        Some("agent.history") => {
+            let pane = v.get("paneId").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            let chat = v.get("chat").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            let before = v.get("before").and_then(|x| x.as_u64());
+            let turns = v.get("turns").and_then(|x| x.as_u64()).unwrap_or(10).clamp(1, crate::timeline::HISTORY_TURNS_MAX as u64) as usize;
+            if !crate::session::valid_chat_id(&chat) {
+                let _ = tx.send(serde_json::json!({
+                    "t": "agent.history", "paneId": pane, "chat": chat, "turns": [],
+                    "reason": "this workspace is not running a coding agent",
+                }).to_string());
+            } else {
+                // Off the socket's thread: the first read of a long conversation can mean a
+                // hundred megabytes, and everything else this connection carries would wait.
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let reply = match crate::timeline::history_for(&chat, before, turns) {
+                        Some(Ok(h)) => serde_json::json!({
+                            "t": "agent.history", "paneId": pane, "chat": chat,
+                            "from": h.from, "before": h.before, "total": h.total,
+                            "turns": h.turns.iter().map(crate::timeline::turn_json).collect::<Vec<_>>(),
+                        }),
+                        Some(Err(e)) => serde_json::json!({
+                            "t": "agent.history", "paneId": pane, "chat": chat, "turns": [],
+                            "reason": format!("this conversation could not be read: {e}"),
+                        }),
+                        None => serde_json::json!({
+                            "t": "agent.history", "paneId": pane, "chat": chat, "turns": [],
+                            "reason": "no transcript found for this conversation yet",
+                        }),
+                    };
+                    let _ = tx.send(reply.to_string());
+                });
+            }
+        }
         Some("manager.board") | Some("manager.memos") | Some("manager.health") => {
             let want = v.get("t").and_then(|t| t.as_str()).unwrap_or_default().to_string();
             let session_name = socket.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();

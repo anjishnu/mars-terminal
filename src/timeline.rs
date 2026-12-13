@@ -380,13 +380,48 @@ fn event_of(v: &Value, text: &str) -> Option<Row> {
 /// it with a fixture — the mapping is the part that breaks, and it should be testable without a
 /// 188 MB file or a live agent.
 pub fn rows_from_str(body: &str, limit: usize) -> Vec<Row> {
+    let mut rows: Vec<Row> = parse_marked(body.as_bytes()).into_iter().map(|(_, _, r)| r).collect();
+
+    if limit > 0 && rows.len() > limit {
+        rows.drain(..rows.len() - limit);
+    }
+    // The newest messages keep their full length; everything above them goes back to the clip.
+    // Done after the window is chosen, so "newest" means newest in what is actually being sent.
+    let mut kept = 0usize;
+    for row in rows.iter_mut().rev() {
+        let text = match row {
+            Row::Assistant { text } | Row::User { text } => text,
+            _ => continue,
+        };
+        kept += 1;
+        if kept > FULL_PROSE_ROWS && text.chars().count() > DETAIL_CHARS {
+            *text = clean(text, DETAIL_CHARS);
+        }
+    }
+    rows
+}
+
+/// Every row a body holds, at full length, each with the offset of the line it came from and
+/// that line's timestamp. `rows_from_str` windows and clips these; a history read cuts them into
+/// turns, which is what the offsets are for.
+///
+/// Bytes rather than a string, split on the newline byte, so an offset is an offset into the
+/// file whatever the bytes between turn out to be.
+fn parse_marked(body: &[u8]) -> Vec<(usize, Option<u64>, Row)> {
     let mut rows: Vec<Row> = Vec::new();
+    // One mark per row: rows pushed while reading a line take that line's mark, filled in when
+    // the next line begins and once more at the end.
+    let mut marks: Vec<(usize, Option<u64>)> = Vec::new();
+    let mut mark: (usize, Option<u64>) = (0, None);
     // Where each tool call landed, so its result can resolve it in place. A result whose call we
     // never saw is ignored rather than invented — with a tail read, the call may simply be above
     // the window.
     let mut pending: Vec<(String, usize, Option<u64>)> = Vec::new();
 
-    for line in body.lines() {
+    for raw in body.split(|b| *b == b'\n') {
+        marks.resize(rows.len(), mark);
+        mark = (raw.as_ptr() as usize - body.as_ptr() as usize, None);
+        let line = String::from_utf8_lossy(raw);
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -398,6 +433,7 @@ pub fn rows_from_str(body: &str, limit: usize) -> Vec<Row> {
         let kind = v["type"].as_str().unwrap_or("");
         let content = &v["message"]["content"];
         let at = v["timestamp"].as_str().and_then(epoch_secs);
+        mark.1 = at;
 
         match kind {
             "user" => {
@@ -498,24 +534,8 @@ pub fn rows_from_str(body: &str, limit: usize) -> Vec<Row> {
             _ => {}
         }
     }
-
-    if limit > 0 && rows.len() > limit {
-        rows.drain(..rows.len() - limit);
-    }
-    // The newest messages keep their full length; everything above them goes back to the clip.
-    // Done after the window is chosen, so "newest" means newest in what is actually being sent.
-    let mut kept = 0usize;
-    for row in rows.iter_mut().rev() {
-        let text = match row {
-            Row::Assistant { text } | Row::User { text } => text,
-            _ => continue,
-        };
-        kept += 1;
-        if kept > FULL_PROSE_ROWS && text.chars().count() > DETAIL_CHARS {
-            *text = clean(text, DETAIL_CHARS);
-        }
-    }
-    rows
+    marks.resize(rows.len(), mark);
+    marks.into_iter().zip(rows).map(|((off, at), row)| (off, at, row)).collect()
 }
 
 /// The last `limit` rows of a conversation, by id.
@@ -594,6 +614,344 @@ fn read_tail(path: &std::path::Path, depth: u64) -> std::io::Result<(u64, Vec<u8
     let mut buf = Vec::new();
     f.take(depth + 1).read_to_end(&mut buf)?;
     Ok((from, buf))
+}
+
+/// How far back one step of a history read reaches, and the most one request will scan.
+///
+/// **Sized from transcripts, not chosen.** A window measured in bytes cannot promise a reader
+/// anything, because tool output is nearly all of the bytes. On the eight largest transcripts on
+/// the machine this was written on (117 MB to 1 GB), the last ten things the person said lay
+/// between 8 and 64 MB from the end, and everything said in those ten turns came to 14 to 45 KB.
+/// The 8 MB ceiling of `rows_for` held one to ten of them, and its live window none to two.
+///
+/// So history is asked for in TURNS and read until it has them. The scan is bounded all the same:
+/// a request that cannot find its turns inside the budget returns what it has and where it got
+/// to, and the reader asks again from there.
+const HISTORY_STEP: u64 = 4 * 1024 * 1024;
+const HISTORY_SCAN_MAX: u64 = 128 * 1024 * 1024;
+/// The most turns one request returns. A turn carries what was said at full length, so this
+/// bounds the payload.
+pub const HISTORY_TURNS_MAX: usize = 40;
+/// How much of a turn's first line is kept to recognise it by. Claude Code opens a record with
+/// the id of the record before it (every one of 344 asks measured across eight transcripts did),
+/// so this many bytes name the record.
+const HEAD_BYTES: usize = 64;
+
+/// ONE THING THE PERSON ASKED, AND WHAT CAME OF IT.
+///
+/// The unit a reader thinks in and the unit a supervisor reasons about: what was asked, what the
+/// agent said back, and how much work it took. A transcript holds that spread across thousands of
+/// lines, nearly all of them tool output; this is the same turn at the size it can be read, kept,
+/// or handed to a model whole.
+///
+/// `from` and `to` are byte offsets into the transcript, which only ever grows. A turn that has
+/// ended therefore never changes, and its `from` is an identity: two readers who hold a turn with
+/// the same `from` hold the same turn.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Turn {
+    /// Where the turn's first line begins, and where the next turn's does (or the read ended).
+    pub from: u64,
+    pub to: u64,
+    /// The first bytes of that first line. What a kept turn is checked against before it is
+    /// believed: if the file at `from` no longer begins this way, it is not the file this turn
+    /// was read from.
+    pub head: String,
+    /// When it was asked and when the last record in it was written, in epoch seconds.
+    pub at: Option<u64>,
+    pub ended: Option<u64>,
+    /// What the person said, a block of text to an entry: nearly always one. Kept apart rather
+    /// than joined so that these are the very rows `rows_for` draws for the same message, and a
+    /// reader holding both can lay one over the other.
+    pub asked: Vec<String>,
+    /// What the agent said, in order, at full length. The tool calls between are counted below.
+    pub said: Vec<String>,
+    pub calls: usize,
+    pub failed: usize,
+    /// Seconds spent inside tool calls: the only durations a transcript states.
+    pub secs: u64,
+    /// The files it wrote to.
+    pub edited: Vec<String>,
+    /// The person interrupted it.
+    pub stopped: bool,
+    /// Nothing was asked after it when it was read, so it may still be going. Never kept.
+    pub open: bool,
+}
+
+pub fn turn_json(t: &Turn) -> Value {
+    serde_json::json!({
+        "from": t.from, "to": t.to, "head": t.head, "at": t.at, "ended": t.ended,
+        "asked": t.asked, "said": t.said, "calls": t.calls, "failed": t.failed, "secs": t.secs,
+        "edited": t.edited, "stopped": t.stopped, "open": t.open,
+    })
+}
+
+fn turn_from(v: &Value) -> Option<Turn> {
+    let strs = |k: &str| v[k].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    Some(Turn {
+        from: v["from"].as_u64()?,
+        to: v["to"].as_u64()?,
+        head: v["head"].as_str()?.to_string(),
+        at: v["at"].as_u64(),
+        ended: v["ended"].as_u64(),
+        asked: strs("asked"),
+        said: strs("said"),
+        calls: v["calls"].as_u64().unwrap_or(0) as usize,
+        failed: v["failed"].as_u64().unwrap_or(0) as usize,
+        secs: v["secs"].as_u64().unwrap_or(0),
+        edited: strs("edited"),
+        stopped: v["stopped"].as_bool().unwrap_or(false),
+        open: false,
+    })
+}
+
+/// The turns that begin inside `region`, oldest first. `base` is the region's offset in the file
+/// and `end` where it stops, so every turn knows where it sits.
+///
+/// Whatever precedes the first ask belongs to a turn that began above the region. It is dropped
+/// here rather than guessed at: the read that reaches that turn's first line will hold all of it.
+fn turns_in(region: &[u8], base: u64, end: u64) -> Vec<Turn> {
+    let mut turns: Vec<Turn> = Vec::new();
+    let mut asked_on = usize::MAX;
+    for (off, at, row) in parse_marked(region) {
+        if let Row::User { text } = row {
+            // Several blocks of text in one message are one ask.
+            if off == asked_on {
+                if let Some(t) = turns.last_mut() {
+                    t.asked.push(text);
+                }
+                continue;
+            }
+            if let Some(t) = turns.last_mut() {
+                t.to = base + off as u64;
+            }
+            asked_on = off;
+            let line = &region[off..];
+            let head = &line[..line.iter().position(|b| *b == b'\n').unwrap_or(line.len()).min(HEAD_BYTES)];
+            turns.push(Turn {
+                from: base + off as u64,
+                to: end,
+                head: String::from_utf8_lossy(head).into_owned(),
+                at,
+                ended: at,
+                asked: vec![text],
+                ..Turn::default()
+            });
+            continue;
+        }
+        let Some(t) = turns.last_mut() else { continue };
+        if at.is_some() {
+            t.ended = at;
+        }
+        match row {
+            Row::Assistant { text } => t.said.push(text),
+            Row::Tool { status, secs, change, summary, .. } => {
+                t.calls += 1;
+                t.failed += usize::from(status == ToolStatus::Failed);
+                t.secs += secs.unwrap_or(0);
+                if change.is_some() && !t.edited.contains(&summary) {
+                    t.edited.push(summary);
+                }
+            }
+            Row::Event { from: "interrupt", .. } => t.stopped = true,
+            _ => {}
+        }
+    }
+    turns
+}
+
+/// Read back from `before` until `turns` asks are in hand, the start of the file is reached, or
+/// `budget` bytes have been read. Returns where the reading got to and every turn that begins
+/// below that point, oldest first: possibly more than were asked for, since a step holds what it
+/// holds, and possibly none, when the budget ran out inside one long turn.
+fn scan(
+    f: &mut std::fs::File,
+    before: u64,
+    turns: usize,
+    mut step: u64,
+    budget: u64,
+) -> std::io::Result<(u64, Vec<Turn>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    // Newest step first; joined once at the end, so that a call and its result are parsed
+    // together however the steps happened to fall.
+    let mut steps: Vec<Vec<u8>> = Vec::new();
+    let mut from = before;
+    let mut asks = 0usize;
+    while from > 0 && asks < turns && before - from < budget {
+        let lo = from.saturating_sub(step);
+        f.seek(SeekFrom::Start(lo))?;
+        let mut buf = vec![0u8; (from - lo) as usize];
+        f.read_exact(&mut buf)?;
+        // A step begins mid-line unless it begins the file. That fragment is the end of a line
+        // the next step back reads whole, so this one starts after it.
+        let cut = if lo == 0 {
+            0
+        } else {
+            // The newline has to leave something after it. A step that holds only the tail of
+            // one line ends ON that line's newline, and cutting there would read nothing and
+            // stand still for ever.
+            match buf.iter().position(|b| *b == b'\n').map(|i| i + 1).filter(|c| *c < buf.len()) {
+                Some(c) => c,
+                // One line longer than the step: reach further rather than skip it.
+                None if step < budget => {
+                    step = step.saturating_mul(2);
+                    continue;
+                }
+                None => break,
+            }
+        };
+        let body = buf.split_off(cut);
+        let mut on = usize::MAX;
+        for (off, _, row) in parse_marked(&body) {
+            if matches!(row, Row::User { .. }) && off != on {
+                asks += 1;
+                on = off;
+            }
+        }
+        steps.push(body);
+        from = lo + cut as u64;
+    }
+    let mut region = Vec::with_capacity(steps.iter().map(Vec::len).sum());
+    for s in steps.iter().rev() {
+        region.extend_from_slice(s);
+    }
+    Ok((from, turns_in(&region, from, before)))
+}
+
+/// WHERE FINISHED TURNS ARE KEPT: one file per conversation, a turn to a line.
+///
+/// Kept because a finished turn costs a great deal to find and can never change. Reaching ten
+/// turns back in a long transcript means reading tens of megabytes of tool output to recover a
+/// few kilobytes of talk; having done that once there is no reason to do it again, and no way for
+/// the answer to go stale, since the transcript is only ever appended to.
+///
+/// It is also the conversation at the size a model can be handed: what was asked, what was said,
+/// how much work each took and which files it touched, in order, with nothing else. Something
+/// that supervises agents can read this file where it could never read the transcript.
+///
+/// Lines are only ever added. A turn noted twice is the same turn twice, and the later line wins.
+pub fn turn_ledger(chat: &str) -> Option<std::path::PathBuf> {
+    Some(crate::sys::paths::home_dir()?.join(".mars").join("turns").join(format!("{chat}.jsonl")))
+}
+
+/// Kept turns by where they END, which is how a reader walking backwards asks for them.
+fn ledger_read(ledger: &std::path::Path) -> std::collections::HashMap<u64, Turn> {
+    std::fs::read_to_string(ledger)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| turn_from(&serde_json::from_str::<Value>(l).ok()?))
+        .map(|t| (t.to, t))
+        .collect()
+}
+
+fn ledger_note(ledger: &std::path::Path, turns: &[Turn]) {
+    use std::io::Write;
+    if turns.is_empty() {
+        return;
+    }
+    if let Some(dir) = ledger.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // One write for the lot, so two processes noting at once interleave whole lines at worst.
+    let lines: String = turns.iter().map(|t| turn_json(t).to_string() + "\n").collect();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(ledger) {
+        let _ = f.write_all(lines.as_bytes());
+    }
+}
+
+/// Does the file still begin, at this turn's offset, the way it did when the turn was read?
+fn still_there(f: &mut std::fs::File, t: &Turn) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut buf = vec![0u8; t.head.len()];
+    f.seek(SeekFrom::Start(t.from)).is_ok() && f.read_exact(&mut buf).is_ok() && buf == t.head.as_bytes()
+}
+
+/// Some turns of a conversation, and where they sit in it.
+pub struct History {
+    /// Where the oldest turn here begins. `0` means there is nothing above it; otherwise ask for
+    /// the turns before this.
+    pub from: u64,
+    pub before: u64,
+    pub total: u64,
+    pub turns: Vec<Turn>,
+}
+
+/// The `turns` most recent turns that end at byte `before` (at the end of the file when `None`).
+/// `None` means what it means for `rows_for`: no file on this machine carries that id.
+pub fn history_for(chat: &str, before: Option<u64>, turns: usize) -> Option<std::io::Result<History>> {
+    let path = crate::conv::transcript_for(chat)?;
+    Some(history_at(&path, turn_ledger(chat).as_deref(), before, turns, HISTORY_STEP, HISTORY_SCAN_MAX))
+}
+
+/// `step` and `budget` are arguments so a check can drive every branch with a file of a few
+/// kilobytes rather than one of a hundred megabytes.
+///
+/// A `before` short of the end of the file is taken to be where a turn begins, because that is
+/// what a previous answer's `from` is. One that is not costs a kept turn whose end is wrong, which
+/// nothing will ever ask for by that end.
+pub(crate) fn history_at(
+    path: &std::path::Path,
+    ledger: Option<&std::path::Path>,
+    before: Option<u64>,
+    turns: usize,
+    step: u64,
+    budget: u64,
+) -> std::io::Result<History> {
+    let total = std::fs::metadata(path)?.len();
+    let mut f = std::fs::File::open(path)?;
+    let (turns, step) = (turns.max(1), step.max(1));
+    let before = before.filter(|b| *b < total);
+    let mut cur = before.unwrap_or(total);
+    let mut known = ledger.map(ledger_read).unwrap_or_default();
+    let mut left = budget;
+    // Newest first while walking back; turned round at the end.
+    let mut out: Vec<Turn> = Vec::new();
+    let note = |known: &mut std::collections::HashMap<u64, Turn>, found: &[Turn]| {
+        if let Some(l) = ledger {
+            ledger_note(l, found);
+        }
+        known.extend(found.iter().map(|t| (t.to, t.clone())));
+    };
+
+    if before.is_none() {
+        // THE TURN STILL OPEN. Only the transcript can say how it stands, so the end of the file
+        // is always read, back to the last thing asked. Whatever finished turns that read passes
+        // over are noted on the way.
+        let (reached, mut found) = scan(&mut f, total, 1, step, left)?;
+        left = left.saturating_sub(total - reached);
+        let Some(mut last) = found.pop() else {
+            return Ok(History { from: reached, before: total, total, turns: Vec::new() });
+        };
+        note(&mut known, &found);
+        last.open = true;
+        cur = last.from;
+        out.push(last);
+    }
+    while out.len() < turns && cur > 0 {
+        if let Some(t) = known.get(&cur).filter(|t| t.from < cur) {
+            if still_there(&mut f, t) {
+                cur = t.from;
+                out.push(t.clone());
+                continue;
+            }
+        }
+        if left == 0 {
+            break;
+        }
+        let (reached, found) = scan(&mut f, cur, turns - out.len(), step, left)?;
+        left = left.saturating_sub(cur - reached);
+        if found.is_empty() {
+            // The budget ran out inside one turn. Say where the reading got to, so the next
+            // request carries on from there rather than starting over.
+            cur = reached;
+            break;
+        }
+        note(&mut known, &found);
+        let take = found.len().min(turns - out.len());
+        out.extend(found.into_iter().rev().take(take));
+        cur = out.last().map(|t| t.from).unwrap_or(reached);
+    }
+    out.reverse();
+    Ok(History { from: cur, before: before.unwrap_or(total), total, turns: out })
 }
 
 /// Rows as the phone receives them. A flat `kind` rather than a nested enum, because the client
