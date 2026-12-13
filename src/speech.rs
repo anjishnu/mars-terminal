@@ -529,8 +529,8 @@ struct Heard {
 }
 
 impl Heard {
-    /// Take one frame from the recogniser; true when the words changed. Anything that is not a
-    /// result (metadata, an event this was not written for) is ignored.
+    /// Take one frame from the recogniser; true when the words changed or more of them settled.
+    /// Anything that is not a result (metadata, an event this was not written for) is ignored.
     fn take(&mut self, frame: &str) -> bool {
         let v: serde_json::Value = serde_json::from_str(frame).unwrap_or_default();
         let (Some("Results"), Some(t), Some(settled)) =
@@ -538,14 +538,19 @@ impl Heard {
         else {
             return false;
         };
-        let before = self.words();
+        let before = (self.words(), self.settled.len());
         self.interim.clear();
         let into = if settled { &mut self.settled } else { &mut self.interim };
         if !into.is_empty() && !t.trim().is_empty() {
             into.push(' ');
         }
         into.push_str(t.trim());
-        self.words() != before
+        (self.words(), self.settled.len()) != before
+    }
+
+    /// How many of the words, from the first, are settled: the phone draws the rest as still open.
+    fn settled_words(&self) -> usize {
+        self.settled.split_whitespace().count()
     }
 
     fn words(&self) -> String {
@@ -698,7 +703,7 @@ fn live_session(url: &str, token: &str, id: &str, rx: &mpsc::Receiver<LiveIn>, o
         let over = match ws.read() {
             Ok(Message::Text(t)) => {
                 if heard.take(&t) {
-                    say(serde_json::json!({ "words": heard.words() }));
+                    say(serde_json::json!({ "words": heard.words(), "settled": heard.settled_words() }));
                 }
                 false
             }
@@ -833,9 +838,13 @@ pub fn selfcheck() -> anyhow::Result<()> {
     assert!(heard.take(&result("open serve.rs", false)) && heard.words() == "open serve.rs");
     assert!(heard.take(&result("Open serve.rs.", true)) && heard.words() == "Open serve.rs.");
     assert!(heard.take(&result("and fix", false)) && heard.words() == "Open serve.rs. and fix");
+    assert_eq!(heard.settled_words(), 2);
     assert!(!heard.take(&result("and fix", false)), "an unchanged interim was reported as new words");
     assert!(heard.take(&result("And fix it.", true)) && heard.words() == "Open serve.rs. And fix it.");
     assert!(!heard.take(r#"{"type":"Metadata","duration":2.1}"#) && !heard.take("not json") && !heard.take(&result("", true)));
+    // A stretch that settles exactly as it stood changes no word, and the phone still has to hear of it.
+    let mut same = Heard::default();
+    assert!(same.take(&result("and fix", false)) && same.take(&result("and fix", true)) && same.settled_words() == 2);
     // The refusals: both limits are `limit`, each says which, and only the daily one is `daily`.
     let spent = live_refusal(429, r#"{"errors":[{"code":3036,"message":"You have used up your daily free allocation of 10,000 neurons"}]}"#);
     let busy = live_refusal(429, r#"{"errors":[{"code":3040,"message":"Capacity temporarily exceeded"}]}"#);
@@ -925,9 +934,9 @@ pub fn live_selfcheck() -> anyhow::Result<()> {
     let got: Vec<serde_json::Value> = frames.try_iter().map(|f| serde_json::from_str(&f).unwrap_or_default()).collect();
     let want = [
         serde_json::json!({ "t": "speech.live", "id": "a1", "state": "open" }),
-        serde_json::json!({ "t": "speech.live", "id": "a1", "words": "open serve" }),
-        serde_json::json!({ "t": "speech.live", "id": "a1", "words": "open serve.rs" }),
-        serde_json::json!({ "t": "speech.live", "id": "a1", "words": "Open serve.rs." }),
+        serde_json::json!({ "t": "speech.live", "id": "a1", "words": "open serve", "settled": 0 }),
+        serde_json::json!({ "t": "speech.live", "id": "a1", "words": "open serve.rs", "settled": 0 }),
+        serde_json::json!({ "t": "speech.live", "id": "a1", "words": "Open serve.rs.", "settled": 2 }),
         serde_json::json!({ "t": "speech.live", "id": "a1", "state": "done", "text": "Open serve.rs." }),
     ];
     assert!(got == want, "the live frames were {got:?}");
