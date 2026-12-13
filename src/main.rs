@@ -8393,6 +8393,158 @@ fi
                 std::fs::remove_dir(&broken)?;
             }
 
+            // HISTORY IS READ IN TURNS, KEPT ONCE READ, AND JOINS WITHOUT A SEAM. A window measured
+            // in bytes holds whatever fits, which on a transcript full of tool output is a turn or
+            // two. A turn is asked for by how many things the person said, read until they are in
+            // hand, and written down so the reading is never done twice.
+            {
+                let talk = sdir.join("talk.jsonl");
+                let kept = sdir.join("talk.turns.jsonl");
+                let _ = std::fs::remove_file(&kept);
+                // Twelve turns: what was asked, a reply and a tool call, a result far larger than
+                // everything said, and a second reply. Turn 3's call fails; turn 5's is an edit.
+                // Each ask opens with the id of the record before it, as Claude Code's do: that
+                // is what a kept turn is recognised by.
+                let fixture = |word: &str| -> String {
+                    (0..12).map(|i| {
+                        let call = if i == 5 {
+                            r#"{"type":"tool_use","id":"tI","name":"Edit","input":{"file_path":"/src/a.rs","old_string":"a","new_string":"b"}}"#
+                        } else {
+                            r#"{"type":"tool_use","id":"tI","name":"Read","input":{"file_path":"/f"}}"#
+                        }.replace("tI", &format!("t{i}"));
+                        format!(
+                            "{{\"parentUuid\":\"{word}-{i:04}\",\"type\":\"user\",\"timestamp\":\"2026-12-01T10:{i:02}:00.000Z\",\"message\":{{\"content\":\"{word} {i}\"}}}}\n\
+                             {{\"type\":\"assistant\",\"timestamp\":\"2026-12-01T10:{i:02}:05.000Z\",\"message\":{{\"id\":\"m{i}\",\"content\":[{{\"type\":\"text\",\"text\":\"first reply {i}\"}},{call}]}}}}\n\
+                             {{\"type\":\"user\",\"timestamp\":\"2026-12-01T10:{i:02}:25.000Z\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t{i}\",\"is_error\":{},\"content\":\"{}\"}}]}}}}\n\
+                             {{\"type\":\"assistant\",\"timestamp\":\"2026-12-01T10:{i:02}:30.000Z\",\"message\":{{\"id\":\"n{i}\",\"content\":[{{\"type\":\"text\",\"text\":\"second reply {i}\"}}]}}}}\n",
+                            i == 3,
+                            "x".repeat(3000)
+                        )
+                    }).collect()
+                };
+                std::fs::write(&talk, fixture("ask"))?;
+                let len = std::fs::metadata(&talk)?.len();
+                let asks = |h: &timeline::History| h.turns.iter().map(|t| t.asked.join(" + ")).collect::<Vec<_>>();
+                // A step far smaller than a turn, so every read is many steps and most begin
+                // mid-line; no ledger, so each read is from the transcript alone.
+                let read = |before, n| timeline::history_at(&talk, None, before, n, 700, u64::MAX);
+
+                let last = read(None, 5)?;
+                assert_eq!(asks(&last), ["ask 7", "ask 8", "ask 9", "ask 10", "ask 11"], "the turns asked for, oldest first");
+                assert_eq!(last.before, len);
+                assert!(last.from > 0, "with turns above it, a read must not claim the beginning");
+                let t = &last.turns[0];
+                assert_eq!(t.said, ["first reply 7", "second reply 7"], "what was said, in order, and nothing else");
+                assert_eq!((t.calls, t.failed, t.secs), (1, 0, 20), "the work is counted, not shown");
+                assert_eq!(t.to, last.turns[1].from, "a turn ends where the next begins");
+                assert!(t.at.is_some() && t.ended > t.at, "and says when it was asked and when it went quiet");
+                assert!(last.turns[4].open && last.turns[..4].iter().all(|t| !t.open), "only the newest turn can still be going");
+
+                // The next read ends where this one began: no turn twice, none missing.
+                let mid = read(Some(last.from), 5)?;
+                assert_eq!(asks(&mid), ["ask 2", "ask 3", "ask 4", "ask 5", "ask 6"], "reads must meet without a gap or an overlap");
+                assert_eq!(mid.turns[1].failed, 1, "a call that failed is counted as one");
+                assert_eq!(mid.turns[3].edited, ["/src/a.rs"], "and a file written to is named");
+                assert!(mid.turns.iter().all(|t| !t.open));
+                let first = read(Some(mid.from), 5)?;
+                assert_eq!(asks(&first), ["ask 0", "ask 1"], "the oldest read holds what is left");
+                assert_eq!(first.from, 0, "and says it is the beginning");
+                // The step is an implementation detail: one big step reads the same turns.
+                assert_eq!(read(None, 5)?.turns, timeline::history_at(&talk, None, None, 5, len * 2, u64::MAX)?.turns);
+
+                // A budget that runs out returns what it found and where it stopped.
+                let short = timeline::history_at(&talk, None, None, 10, 700, 9000)?;
+                assert!(!short.turns.is_empty() && short.turns.len() < 10, "a bounded read stops short: {}", short.turns.len());
+                let rest = read(Some(short.from), 12)?;
+                assert_eq!([asks(&rest), asks(&short)].concat().len(), 12, "and what it left is still reachable from where it stopped");
+
+                // KEPT. The first read writes down every turn that has ended; the second is given
+                // a budget that reaches the open turn and no further, so the eleven others can
+                // only have come from what was kept.
+                let whole = timeline::history_at(&talk, Some(&kept), None, 12, 700, u64::MAX)?;
+                assert_eq!(whole.turns.len(), 12);
+                assert_eq!(whole.from, 0);
+                let lines = std::fs::read_to_string(&kept)?.lines().count();
+                assert_eq!(lines, 11, "every turn that has ended is kept, once; the open one is not");
+                let again = timeline::history_at(&talk, Some(&kept), None, 12, 700, 5000)?;
+                assert_eq!(again.turns, whole.turns, "a kept turn is the turn that was read");
+                assert_eq!(timeline::history_at(&talk, None, None, 12, 700, 5000)?.turns.len(), 1,
+                    "the same budget without what was kept reaches one turn, or this proves nothing");
+                // What is kept is one turn to a line, readable by anything that reads JSON.
+                let line: serde_json::Value = serde_json::from_str(std::fs::read_to_string(&kept)?.lines().next().unwrap_or(""))?;
+                assert!(line["asked"].is_array() && line["said"].is_array() && line["calls"].is_u64());
+
+                // ONE MESSAGE, SEVERAL BLOCKS OF TEXT: one turn, and each block kept as it was
+                // written, because that is how the same message reads as rows.
+                let two = sdir.join("talk-blocks.jsonl");
+                std::fs::write(&two, concat!(
+                    r#"{"parentUuid":"b-0","type":"user","timestamp":"2026-12-01T09:00:00.000Z","message":{"content":[{"type":"text","text":"first block"},{"type":"text","text":"second block"}]}}"#, "\n",
+                    r#"{"type":"assistant","timestamp":"2026-12-01T09:00:05.000Z","message":{"id":"b1","content":[{"type":"text","text":"an answer"}]}}"#, "\n",
+                    r#"{"parentUuid":"b-1","type":"user","timestamp":"2026-12-01T09:01:00.000Z","message":{"content":"and another"}}"#, "\n",
+                ))?;
+                let blocks = timeline::history_at(&two, None, None, 5, 700, u64::MAX)?;
+                assert_eq!(blocks.turns.len(), 2, "two blocks of one message must not be two turns");
+                assert_eq!(blocks.turns[0].asked, ["first block", "second block"]);
+                assert_eq!(blocks.turns[0].said, ["an answer"]);
+                let as_rows = timeline::rows_from_str(&std::fs::read_to_string(&two)?, 0);
+                let users = as_rows.iter().filter(|r| matches!(r, timeline::Row::User { .. })).count();
+                assert_eq!(users, blocks.turns.iter().map(|t| t.asked.len()).sum::<usize>(), "a turn asks in the rows the timeline draws");
+
+                // NOT BELIEVED BLINDLY. The same name and length holding a different conversation:
+                // what was kept no longer matches the file, so the file is read.
+                std::fs::write(&talk, fixture("zzz"))?;
+                assert_eq!(std::fs::metadata(&talk)?.len(), len, "same length, or the offsets would not line up to be wrong");
+                let other = timeline::history_at(&talk, Some(&kept), None, 12, 700, u64::MAX)?;
+                assert!(asks(&other).iter().all(|a| a.starts_with("zzz")), "a kept turn that the file no longer holds must not be served");
+
+                assert!(timeline::history_at(&sdir.join("talk-missing.jsonl"), None, None, 5, 700, u64::MAX).is_err(),
+                    "a transcript that cannot be read says so");
+                let _ = std::fs::remove_file(&kept);
+
+                // OVER THE WIRE, as a phone asks it: the bridge's own handler, the transcript
+                // found by its conversation id under the home directory, and the answer in the
+                // shape the app reads. The checks above call the reader; this one sends a frame.
+                #[cfg(feature = "web")]
+                {
+                    let chat = "0f0e0d0c-0b0a-4099-8877-665544332211";
+                    let home = std::env::var_os("HOME");
+                    let wirehome = sdir.join("wirehome");
+                    let project = wirehome.join(".claude").join("projects").join("-work-talk");
+                    std::fs::create_dir_all(&project)?;
+                    std::fs::write(project.join(format!("{chat}.jsonl")), fixture("ask"))?;
+                    std::env::set_var("HOME", &wirehome);
+                    let ask = |frame: String| -> serde_json::Value {
+                        serve::client_reply_for_test(&frame).and_then(|f| serde_json::from_str(&f).ok()).unwrap_or_default()
+                    };
+                    let last = ask(format!(r#"{{"t":"agent.history","paneId":"p7","chat":"{chat}","turns":4}}"#));
+                    let prev = ask(format!(r#"{{"t":"agent.history","paneId":"p7","chat":"{chat}","turns":4,"before":{}}}"#, last["from"]));
+                    let none = ask(r#"{"t":"agent.history","paneId":"p7","chat":"0f0e0d0c-0b0a-4099-8877-000000000000"}"#.to_string());
+                    let bad = ask(r#"{"t":"agent.history","paneId":"p7","chat":"../../etc/passwd"}"#.to_string());
+                    let ledger = wirehome.join(".mars").join("turns").join(format!("{chat}.jsonl"));
+                    let kept_lines = std::fs::read_to_string(&ledger).map(|s| s.lines().count()).unwrap_or(0);
+                    match home {
+                        Some(h) => std::env::set_var("HOME", h),
+                        None => std::env::remove_var("HOME"),
+                    }
+                    assert!(last["t"] == "agent.history" && last["paneId"] == "p7" && last["chat"] == chat, "the answer must say what it answers: {last}");
+                    let asks = |v: &serde_json::Value| v["turns"].as_array().map(|a| a.iter().map(|t| t["asked"][0].as_str().unwrap_or("").to_string()).collect::<Vec<_>>()).unwrap_or_default();
+                    assert_eq!(asks(&last), ["ask 8", "ask 9", "ask 10", "ask 11"]);
+                    assert_eq!(asks(&prev), ["ask 4", "ask 5", "ask 6", "ask 7"], "`before` is where the last answer began");
+                    assert_eq!(last["before"], last["total"], "asked without `before`, it answers from the end");
+                    assert_eq!(prev["before"], last["from"]);
+                    let t = &last["turns"][0];
+                    assert!(
+                        t["from"].is_u64() && t["to"].is_u64() && t["at"].is_u64() && t["asked"].as_array().is_some_and(|a| a.len() == 1) && t["said"].as_array().is_some_and(|a| a.len() == 2)
+                            && t["calls"] == 1 && t["failed"] == 0 && t["secs"] == 20 && t["edited"].is_array() && t["open"] == false,
+                        "a turn in the shape the app reads: {t}"
+                    );
+                    assert_eq!(last["turns"][3]["open"], true);
+                    assert!(none["turns"].as_array().is_some_and(Vec::is_empty) && none["reason"].is_string(), "no such conversation is an answer, with a reason: {none}");
+                    assert!(bad["turns"].as_array().is_some_and(Vec::is_empty) && bad["reason"].is_string(), "an id that is not an id is refused: {bad}");
+                    assert!(kept_lines >= 7, "what the wire read is kept under the home directory: {kept_lines} lines");
+                }
+            }
+
             // A DEEPER WINDOW IS THE SAME TAIL WITH MORE IN FRONT OF IT. That is the property the
             // whole feature rests on: the window grows backwards and its end stays at EOF, so the
             // parser never meets a tool call whose result lies below what it can see — and nothing
@@ -8465,6 +8617,7 @@ fi
         }
         println!("[selfcheck] timeline: an unreadable transcript says so, never 'not started' ... PASS");
         println!("[selfcheck] timeline: a deeper window is the same tail, reaching further ... PASS");
+        println!("[selfcheck] timeline: history is read in turns, kept once read, and never taken on trust ... PASS");
         println!("[selfcheck] conv: a conversation from another directory is refused ... PASS");
         println!("[selfcheck] manager: a workspace id outlives the daemon that minted it ... PASS");
         println!("[selfcheck] manager: a name is suggested once, then the rename itself silences it ... PASS");
