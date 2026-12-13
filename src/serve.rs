@@ -2075,7 +2075,7 @@ fn start_tunnel(local_port: u16) -> Result<(Option<std::process::Child>, String,
     let foreign = match tunnel_state() {
         TunnelState::Ours(url) => {
             crate::session::debug_log(&format!("[rover] adopting the running ngrok tunnel {url}"));
-            return Ok((None, url, None));
+            return Ok((None, adopt_front(local_port, url), None));
         }
         TunnelState::Foreign { api, addrs, port_match } => {
             crate::session::debug_log(&format!("[rover] not using a foreign ngrok agent's tunnels at {api} ({})", addrs.join(", ")));
@@ -2443,6 +2443,90 @@ fn claim_front(api: &str, port: u16, public: &str, machine: &str) -> std::result
         "upstream": { "url": format!("http://127.0.0.1:{port}") },
         "traffic_policy": front_policy(machine),
     }))
+}
+
+/// What an agent's `/api/endpoints` says about the endpoint at a public address.
+#[derive(Debug, PartialEq)]
+pub enum FrontRule {
+    /// No endpoint there forwarding to this port: not this agent's to fix.
+    Absent,
+    /// It carries the rule that passes other machines' paths on.
+    Present,
+    /// It holds the address with no rule, under this name.
+    Missing(String),
+}
+
+/// Pure: read an agent's endpoint list for the address this bridge holds.
+pub fn front_rule(body: &str, public: &str, machine: &str, port: u16) -> FrontRule {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else { return FrontRule::Absent };
+    let public = public.trim_end_matches('/');
+    let mine = format!("/m/{machine}/");
+    for e in v["endpoints"].as_array().into_iter().flatten() {
+        let at = e["url"].as_str().map(|u| u.trim_end_matches('/'));
+        let to = e["upstream"]["url"].as_str().unwrap_or_default();
+        if at != Some(public) || !to.trim_end_matches('/').ends_with(&format!(":{port}")) {
+            continue;
+        }
+        let rule = e["traffic_policy"].as_str().unwrap_or_default();
+        if rule.contains("forward-internal") && rule.contains(&mine) {
+            return FrontRule::Present;
+        }
+        return FrontRule::Missing(e["name"].as_str().unwrap_or_default().to_string());
+    }
+    FrontRule::Absent
+}
+
+/// The agent this bridge adopted holds the address — but with the rule on it?
+///
+/// Not if a Mars from before addresses were shared started it, and an in-place upgrade keeps that
+/// agent running on purpose, so the phone never loses its tunnel. Adopted as it is, this machine
+/// answers its own links and every machine behind it is unreachable, with nothing on either
+/// machine saying why. So the endpoint is put back on the same agent, with the rule: a moment
+/// without the address, during a restart that is already a blip for the phone.
+fn adopt_front(port: u16, url: String) -> String {
+    let me = crate::session::machine_id();
+    if !routable(&me) || url.ends_with(".internal") {
+        return url;
+    }
+    let public = url.strip_suffix(&machine_route(&me)).unwrap_or(&url).to_string();
+    // Behind a shared address the adopted base is the holder's, not ours to change.
+    if url != public && holds_address(port, &url) == Some(false) {
+        return url;
+    }
+    for api in ngrok_api_candidates() {
+        let Ok(resp) = ureq::get(&format!("{api}/api/endpoints")).timeout(Duration::from_secs(3)).call() else { continue };
+        let Ok(body) = resp.into_string() else { continue };
+        let name = match front_rule(&body, &public, &me, port) {
+            FrontRule::Absent => continue,
+            FrontRule::Present => return shared_base(&public, &me),
+            FrontRule::Missing(name) => name,
+        };
+        let upstream = serde_json::json!({ "url": format!("http://127.0.0.1:{port}") });
+        let _ = ureq::delete(&format!("{api}/api/endpoints/{name}")).timeout(Duration::from_secs(5)).call();
+        return match claim_front(&api, port, &public, &me) {
+            Ok(_) => {
+                crate::session::debug_log(&format!("[rover] put the shared-address rule on the adopted endpoint {public}"));
+                shared_base(&public, &me)
+            }
+            // Another machine took the address in that moment: stand behind it, as a fresh start would.
+            Err(why) if why.contains("ERR_NGROK_334") => {
+                match post_endpoint(&api, serde_json::json!({ "name": "mars-behind", "url": private_url(&me), "upstream": upstream })) {
+                    Ok(_) => shared_base(&public, &me),
+                    Err(e) => {
+                        crate::session::debug_log(&format!("[rover] lost the address and could not go behind it: {e}"));
+                        url
+                    }
+                }
+            }
+            // ngrok will not take the rule here: put the address back as it was.
+            Err(why) => {
+                crate::session::debug_log(&format!("[rover] the shared-address rule was refused ({why}); keeping the address without it"));
+                let _ = post_endpoint(&api, serde_json::json!({ "name": "mars-front", "url": public, "upstream": upstream }));
+                public
+            }
+        };
+    }
+    url
 }
 
 fn post_endpoint(api: &str, body: serde_json::Value) -> std::result::Result<String, String> {

@@ -8921,6 +8921,23 @@ fi
         let action = &rule["on_http_request"][0]["actions"][0];
         assert_eq!(action["type"], "forward-internal");
         assert!(action["config"]["url"].as_str().is_some_and(|u| u.starts_with("https://mars-${") && u.ends_with(".internal")), "a target outside Mars's own names");
+        // An adopted agent's endpoint: the rule is there, missing, or the endpoint is not ours.
+        {
+            let me = "m5e6f7a8b";
+            let public = "https://calm-otter-example.ngrok-free.dev";
+            let ep = |policy: Option<&str>, port: u16| serde_json::json!({ "endpoints": [{
+                "name": "command_line", "url": public, "upstream": { "url": format!("http://127.0.0.1:{port}") },
+                "traffic_policy": policy,
+            }] }).to_string();
+            let rule = serde_json::to_string(&serve::front_policy(me)).unwrap();
+            assert_eq!(serve::front_rule(&ep(None, 8787), public, me, 8787), serve::FrontRule::Missing("command_line".into()),
+                "an agent from before sharing holds the address with no rule, and was taken as fine");
+            assert_eq!(serve::front_rule(&ep(Some(&rule), 8787), public, me, 8787), serve::FrontRule::Present);
+            assert_eq!(serve::front_rule(&ep(Some(&serde_json::to_string(&serve::front_policy("m1a2b3c4d")).unwrap()), 8787), public, me, 8787),
+                serve::FrontRule::Missing("command_line".into()), "another machine's rule would forward this machine's own path away");
+            assert_eq!(serve::front_rule(&ep(None, 3000), public, me, 8787), serve::FrontRule::Absent, "an endpoint to another port is not ours to change");
+            assert_eq!(serve::front_rule("not json", public, me, 8787), serve::FrontRule::Absent);
+        }
         assert_eq!(serve::private_url("m5e6f7a8b"), "https://mars-m5e6f7a8b.internal");
         // ngrok's own line when the address is held — captured from a real agent, host renamed.
         // It is the only place a machine that did not get the address learns what it is.
