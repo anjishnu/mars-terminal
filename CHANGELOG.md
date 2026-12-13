@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.7.7
+
+Up to three machines can share one free ngrok account, and a machine can be reached through
+Tailscale instead. Rover's talk can use a speech provider on the machine, Claude Code's menus
+reach the phone as choices, and a Claude conversation says who sent each message.
+
+### Added
+
+- **Three machines on one ngrok address.** A free ngrok account has one address, so a second
+  machine with the same authtoken printed a link nobody could reach: the first machine answered
+  it and refused the token. Each machine now holds one endpoint: the address, or a private one
+  named after its machine id. Links carry the machine id in their path (`/m/<id>/ws`), the
+  machine holding the address passes the others on, and when it stops another takes the address
+  within about 20 seconds. Upgrade the machine that holds the address first. Links printed
+  before this still reach that machine.
+- **`mars pair --via tailscale`** publishes the bridge with Tailscale Funnel and prints a link to
+  the machine's own `ts.net` name. Remembered per machine; chosen by itself when ngrok is absent
+  and Tailscale is present. Written against Tailscale's documented commands and not yet run on a
+  real tailnet.
+- **Rover's talk through a speech provider on the machine.** Connect Groq, Cloudflare Workers AI or
+  ElevenLabs; the key stays in `~/.config/mars/speech.json` (0600) and never crosses the bridge.
+  With Cloudflare, words stream back while talk is held, with a count of those that are settled.
+  `mars speech test` re-checks the linked provider.
+- **Claude Code's menus reach the phone.** A numbered permission menu is read off the screen, the
+  pane is marked blocked, and each option goes to the phone with the keys that choose it and the
+  lines above the question.
+- **Decision briefs.** A workspace note can carry the goal, what is done and what the choice turns
+  on for a blocked pane, with one action marked as recommended.
+
+### Changed
+
+- **A Claude conversation says who sent each message.** Background task results, other agents'
+  reports, compaction summaries and programmatic prompts are no longer shown as the person's own
+  words, and Claude Code's request bookkeeping leaves no row.
+- **Groq defaults point at models Groq still serves**, and a stored tier file no longer keeps
+  retired models in front of the shipped ones.
+
+### Fixed
+
+- **Claude Code running as `claude.exe`** (as its npm package installs it, Linux included) is
+  recognised as an agent again, so its conversation is identified and a reboot resumes it.
+
 ## 0.7.6
 
 The manager's replies reach Rover again.
