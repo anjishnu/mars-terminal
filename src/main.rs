@@ -8277,6 +8277,41 @@ fi
             assert_eq!(timeline::rows_from_str(esc, 0)[0], Row::Assistant { text: "a[2Jb".into() },
                 "no escape sequence reaches a phone");
 
+            // WHO SENT IT. Claude Code files all of these as `user`, and only the first was typed
+            // by a person. Drawn as the person's, they made 46% of "your" messages on a real
+            // machine something nobody wrote. The record names its sender, so ask the record.
+            let senders = concat!(
+                r#"{"type":"user","origin":{"kind":"human"},"promptSource":"typed","message":{"content":"why is <agent-message> shown as mine?\n<system-reminder>be brief</system-reminder>"}}"#, "\n",
+                r#"{"type":"user","origin":{"kind":"task-notification"},"message":{"content":"<task-notification>\n<task-id>b7</task-id>\n<tool-use-id>toolu_1</tool-use-id>\n<summary>Background command \"Build\" completed (exit code 0)</summary>\n</task-notification>"}}"#, "\n",
+                r#"{"type":"user","origin":{"kind":"peer"},"isMeta":true,"message":{"content":"Another Claude session sent a message:\n<agent-message from=\"a9\">It wraps.</agent-message>"}}"#, "\n",
+                r#"{"type":"user","isCompactSummary":true,"message":{"content":"This session is being continued from a previous conversation."}}"#, "\n",
+                r#"{"type":"user","message":{"content":"[Request interrupted by user for tool use]"}}"#, "\n",
+                r#"{"type":"user","promptSource":"sdk","message":{"content":"<!-- nightly-check -->\nRun the tests."}}"#, "\n",
+                r#"{"type":"user","isMeta":true,"message":{"content":"Skill instructions the person never saw."}}"#, "\n",
+                r#"{"type":"api-request-blob","message":{"model":"x"}}"#, "\n",
+                r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"a","name":"Grep","input":{"pattern":"x"}},{"type":"tool_use","id":"b","name":"Read","input":{"file_path":"/r/a.rs"}}]}}"#, "\n",
+            );
+            let r = timeline::rows_from_str(senders, 0);
+            assert_eq!(r[0], Row::User { text: "why is <agent-message> shown as mine?".into() },
+                "a person's message keeps its words and loses the note the harness appended");
+            assert!(matches!(&r[1], Row::Event { from: "task", title, call, .. }
+                if title == "Build finished" && call == "toolu_1"), "{:?}", r[1]);
+            assert!(matches!(&r[2], Row::Event { from: "agent", text, .. } if text == "It wraps."), "{:?}", r[2]);
+            assert!(matches!(&r[3], Row::Event { from: "summary", .. }), "{:?}", r[3]);
+            assert!(matches!(&r[4], Row::Event { from: "interrupt", .. }), "{:?}", r[4]);
+            assert!(matches!(&r[5], Row::Event { from: "program", title, text, .. }
+                if title == "Program · nightly-check" && text == "Run the tests."), "{:?}", r[5]);
+            // Calls issued in one reply say so, which is what lets a reader see them as one step.
+            assert!(matches!((&r[6], &r[7]), (Row::Tool { msg: a, .. }, Row::Tool { msg: b, .. })
+                if a == "m1" && b == "m1"));
+            // ...and the meta record and the request record leave no trace: the second was 43% of
+            // all rows, shown as `(api-request-blob)`.
+            assert_eq!(r.len(), 8, "{r:?}");
+            let sent = timeline::rows_json(&r);
+            assert_eq!(sent[1]["kind"], "event");
+            assert_eq!(sent[1]["from"], "task");
+            assert_eq!(sent[6]["msg"], "m1");
+
             // `limit` keeps the TAIL — a supervisor opening a pane wants the latest, not the oldest.
             let rows = timeline::rows_from_str(fixture, 2);
             assert_eq!(rows.len(), 2);
