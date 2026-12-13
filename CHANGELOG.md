@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.7.8
+
+A conversation's history is read in turns, and each turn is kept once read.
+
+### Changed
+
+- **History in turns, not bytes.** Rover could only ask for the end of a transcript by size, and
+  tool output is nearly all of a transcript's bytes: on the largest transcripts, 8 MB held between
+  one and ten of the things the person had said. `agent.history` now returns the last N turns, each
+  with what was asked, what the agent said back in full, and its tool calls as a count, and says
+  where to ask from for the turns above.
+- **Kept turns.** A turn that has ended cannot change, so each one read is written to
+  `~/.mars/turns/<conversation>.jsonl`, a turn to a line, and served from there afterwards. Only the
+  turn still open is read from the transcript. Ten turns take 0.25 to 1 s the first time on
+  300 MB to 1 GB transcripts; thirty take about 0.1 s once kept.
+
 ## 0.7.7
 
 Up to three machines can share one free ngrok account, and a machine can be reached through
