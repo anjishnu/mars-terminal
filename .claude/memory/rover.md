@@ -285,3 +285,9 @@ Rover is the semantics-first mobile client (see `design_ideas/rover-brand.md`,
   the failure; or ask the REST endpoint with ureq when a 429 arrives bare.
 - No way to run the bridge's `speech.live.*` arms end to end without dialing Cloudflare: the
   address is not configurable on purpose (a knob that redirects it would redirect the token).
+- Claude Code (2.1.3xx) marks who sent each `user` record: `origin.kind` (`human`,
+  `task-notification`, `peer`), `promptSource` (`typed`, `queued`, `sdk`, `system`), `isMeta`,
+  `isCompactSummary`. `timeline.rs` reads the record first and the text only for older files.
+  On 40 real transcripts 46% of `user` records were not typed by a person, and `api-request-blob`
+  (a `message`-bearing bookkeeping record before every reply) was 43% of all rows. Headless
+  `sdk` prompts start with an HTML comment tag (35 of 35), which is where the row's name comes from.

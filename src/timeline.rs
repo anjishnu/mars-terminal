@@ -62,7 +62,12 @@ pub enum Row {
         /// command is how long it took, and the transcript timestamps both ends, so answering it
         /// costs a subtraction.
         secs: Option<u64>,
+        /// The reply that issued this call. Calls issued together share it.
+        msg: String,
     },
+    /// Something Claude Code filed as a `user` record that no person typed: a background task
+    /// finishing, another agent's message, a compaction summary, an interrupt notice.
+    Event { from: &'static str, title: String, text: String, call: String },
     /// The model thinking aloud. Common enough that treating it as unknown would bury the
     /// timeline; muted rather than hidden, because on a phone it is usually skipped and
     /// occasionally the most informative thing there.
@@ -301,6 +306,76 @@ fn is_slash_command(t: &str) -> bool {
     verb.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') && words.count() <= 2
 }
 
+/// The text between `<tag>` and `</tag>`, if both are there.
+fn between<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
+    let open = s.find(&format!("<{tag}"))?;
+    let from = open + s[open..].find('>')? + 1;
+    let to = from + s[from..].find(&format!("</{tag}>"))?;
+    Some(s[from..to].trim())
+}
+
+/// A person's message with the harness's appended notes taken off.
+fn without_reminders(text: &str) -> String {
+    let mut out = text.to_string();
+    while let (Some(a), Some(b)) = (out.find("<system-reminder>"), out.find("</system-reminder>")) {
+        if b < a {
+            break;
+        }
+        out.replace_range(a..b + "</system-reminder>".len(), "");
+    }
+    out.trim().to_string()
+}
+
+/// A `user` record nobody typed, as the row that says what it was. `None` for a person's message.
+///
+/// Claude Code marks the sender on the record (`origin.kind`), so this asks the record first and
+/// reads the text only for records written before that field existed.
+fn event_of(v: &Value, text: &str) -> Option<Row> {
+    let t = text.trim_start();
+    let origin = v["origin"]["kind"].as_str().unwrap_or("");
+    // A person may quote any of the markers below; the record saying a person sent it settles it.
+    if origin == "human" {
+        return None;
+    }
+    if v["isCompactSummary"].as_bool().unwrap_or(false) || t.starts_with("This session is being continued from") {
+        return Some(Row::Event { from: "summary", title: "Context compacted".into(), text: clean(text, DETAIL_CHARS), call: String::new() });
+    }
+    if origin == "task-notification" || t.starts_with("<task-notification") {
+        // `Background command "Build" completed (exit code 0)` reads as `Build finished`.
+        let title = between(t, "summary").unwrap_or("A background task finished");
+        let title = title.trim_start_matches("Background command ").trim_start_matches("Agent ");
+        let title = title.replace('"', "").replace(" completed (exit code 0)", " finished");
+        return Some(Row::Event {
+            from: "task",
+            title: clean(&title, 160),
+            text: String::new(),
+            call: between(t, "tool-use-id").unwrap_or_default().to_string(),
+        });
+    }
+    if origin == "peer" || t.contains("<agent-message") || t.contains("<teammate-message") {
+        let tag = if t.contains("<teammate-message") { "teammate-message" } else { "agent-message" };
+        let body = between(t, tag).unwrap_or(t);
+        // The hand-back's own first line is addressed to the model, not to a reader.
+        let body = body.strip_prefix("[Subagent hand-back]").map_or(body, |r| r.split_once('\n').map_or("", |(_, rest)| rest));
+        return Some(Row::Event { from: "agent", title: "Report from another agent".into(), text: clean(body, PROSE_CHARS), call: String::new() });
+    }
+    // Sent by a script or a schedule through the SDK: a prompt, but not a person's.
+    if v["promptSource"].as_str() == Some("sdk") {
+        // A leading HTML comment is the sender's own tag for the prompt; it names it better than we can.
+        let body = without_reminders(text);
+        let (tag, body) = match body.strip_prefix("<!--").and_then(|r| r.split_once("-->")) {
+            Some((tag, rest)) => (tag.trim().to_string(), rest.trim().to_string()),
+            None => (String::new(), body),
+        };
+        let title = if tag.is_empty() || tag.chars().count() > 60 { "Prompt from a program".to_string() } else { format!("Program · {tag}") };
+        return Some(Row::Event { from: "program", title, text: clean(&body, PROSE_CHARS), call: String::new() });
+    }
+    if t.starts_with("[Request interrupted") {
+        return Some(Row::Event { from: "interrupt", title: "You stopped Claude".into(), text: String::new(), call: String::new() });
+    }
+    None
+}
+
 /// Parse a whole transcript body into rows. Separate from the file read so the selfcheck can drive
 /// it with a fixture — the mapping is the part that breaks, and it should be testable without a
 /// 188 MB file or a live agent.
@@ -327,8 +402,10 @@ pub fn rows_from_str(body: &str, limit: usize) -> Vec<Row> {
         match kind {
             "user" => {
                 if let Some(text) = content.as_str() {
-                    if !is_machinery(text) {
-                        let t = clean(text, PROSE_CHARS);
+                    if let Some(event) = event_of(&v, text) {
+                        rows.push(event);
+                    } else if !is_machinery(text) && !v["isMeta"].as_bool().unwrap_or(false) {
+                        let t = clean(&without_reminders(text), PROSE_CHARS);
                         if !t.is_empty() {
                             rows.push(Row::User { text: t });
                         }
@@ -354,8 +431,11 @@ pub fn rows_from_str(body: &str, limit: usize) -> Vec<Row> {
                             }
                         }
                         "text" => {
-                            let t = clean(block["text"].as_str().unwrap_or(""), PROSE_CHARS);
-                            if !t.is_empty() && !is_machinery(&t) {
+                            let raw = block["text"].as_str().unwrap_or("");
+                            let t = clean(&without_reminders(raw), PROSE_CHARS);
+                            if let Some(event) = event_of(&v, raw) {
+                                rows.push(event);
+                            } else if !t.is_empty() && !is_machinery(&t) && !v["isMeta"].as_bool().unwrap_or(false) {
                                 rows.push(Row::User { text: t });
                             }
                         }
@@ -390,6 +470,7 @@ pub fn rows_from_str(body: &str, limit: usize) -> Vec<Row> {
                                 detail: None,
                                 change,
                                 secs: None,
+                                msg: v["message"]["id"].as_str().unwrap_or_default().to_string(),
                             });
                         }
                         "thinking" => {
@@ -412,6 +493,7 @@ pub fn rows_from_str(body: &str, limit: usize) -> Vec<Row> {
             // unknown rows would have made the timeline roughly half noise, which is how a
             // "never drop a line" rule turns into a screen nobody reads. The rule survives where
             // it earns its keep: something that IS a message and that we cannot map still shows.
+            other if other.starts_with("api-request") => {}
             other if v.get("message").is_some() => rows.push(Row::Unknown { label: clean(other, 40) }),
             _ => {}
         }
@@ -526,8 +608,11 @@ pub fn rows_json(rows: &[Row]) -> Vec<Value> {
                 "kind": "todo",
                 "todos": items.iter().map(|(t, st)| serde_json::json!({ "text": t, "status": st })).collect::<Vec<_>>(),
             }),
-            Row::Tool { id, name, summary, status, detail, change, secs } => serde_json::json!({
-                "kind": "tool", "id": id, "name": name, "summary": summary,
+            Row::Event { from, title, text, call } => serde_json::json!({
+                "kind": "event", "from": from, "title": title, "text": text, "call": call,
+            }),
+            Row::Tool { id, name, summary, status, detail, change, secs, msg } => serde_json::json!({
+                "kind": "tool", "id": id, "name": name, "summary": summary, "msg": msg,
                 "status": status.as_str(), "detail": detail, "secs": secs,
                 "change": change.as_ref().map(|c| serde_json::json!({ "before": c.before, "after": c.after })),
             }),
