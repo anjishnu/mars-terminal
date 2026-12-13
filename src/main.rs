@@ -251,7 +251,7 @@ pub const CLI_VERBS: &[&str] = &[
 #[cfg(feature = "web")]
 const PAIR_HELP: &str = "\
 usage: mars pair [session] [--all] [--check] [--link] [--open] [--desk [--web <dir>]]
-                 [--domain <name>] [--own-ngrok] [--supervise] [--reset]
+                 [--via <ngrok|tailscale>] [--domain <name>] [--own-ngrok] [--supervise] [--reset]
        mars serve …                 same verb, older name
        mars qr [session] [--all]    just the code, for a phone camera
 
@@ -260,11 +260,24 @@ usage: mars pair [session] [--all] [--check] [--link] [--open] [--desk [--web <d
   --link         reprint the pairing link for a bridge already running
   --open         open the paired app here, on this machine
   --desk         the link aimed at the desktop shell
+  --via <how>    how a phone reaches this machine, remembered: `ngrok` (the default) or `tailscale`
   --domain <d>   pin the tunnel URL so the QR survives restarts
   --own-ngrok    give Rover an ngrok account of its own (asks for its authtoken once);
                  `mars pair` offers this by itself when the machine's account has no domain to spare
   --supervise    hand the bridge to launchd
   --reset        rotate the pairing token — drops every paired client
+
+being reachable — a phone needs a public address for this machine, and there are two ways to get one:
+
+  ngrok       install ngrok, then `ngrok config add-authtoken <token>` (free at dashboard.ngrok.com),
+              then `mars pair`. One free account has one address; up to three of your machines
+              share it automatically, each chosen by its own id in the link. A fourth needs
+              `mars pair --own-ngrok` or a paid plan.
+  tailscale   install Tailscale and `tailscale up` on this machine, then `mars pair --via tailscale`.
+              Every machine gets its own address, with no limit of three. The first time,
+              Tailscale asks you to approve HTTPS certificates and Funnel for your tailnet.
+
+  `mars pair --check` says which is in use and what is missing.
 
 environment: MARS_NGROK_DOMAIN, MARS_NGROK_API (agent API, default http://127.0.0.1:4040),
              MARS_NGROK_CONFIG (an ngrok config file of Mars's own), NGROK_AUTHTOKEN,
@@ -274,7 +287,7 @@ environment: MARS_NGROK_DOMAIN, MARS_NGROK_API (agent API, default http://127.0.
 /// Flags each Rover verb accepts. `--web` and `--domain` take a value.
 #[cfg(feature = "web")]
 const PAIR_FLAGS: &[&str] = &[
-    "--all", "--check", "--link", "--open", "--desk", "--web", "--domain", "--own-ngrok", "--supervise", "--reset",
+    "--all", "--check", "--link", "--open", "--desk", "--web", "--via", "--domain", "--own-ngrok", "--supervise", "--reset",
 ];
 #[cfg(feature = "web")]
 const QR_FLAGS: &[&str] = &["--all"];
@@ -299,7 +312,7 @@ fn check_pair_flags(rest: &[String], known: &[&str]) -> std::result::Result<(), 
                 eprintln!("mars: unknown option `{a}`\n\n{PAIR_HELP}");
                 std::process::exit(2);
             }
-            takes_value = matches!(a.as_str(), "--web" | "--domain");
+            takes_value = matches!(a.as_str(), "--web" | "--domain" | "--via");
         }
     }
     Ok(())
@@ -1046,6 +1059,16 @@ fn main() -> Result<()> {
             }
             if has("--own-ngrok") {
                 std::env::set_var(serve::SETUP_ENV, "1");
+            }
+            // HOW THIS MACHINE IS REACHED. Remembered, because a supervised bridge and a new shell
+            // both have to make the same choice the person made once — and then carries on to
+            // pair, since choosing a way in is only ever done in order to use it.
+            if let Some(i) = rest.iter().position(|a| a == "--via") {
+                let via = rest.get(i + 1).map(String::as_str).filter(|v| matches!(*v, "ngrok" | "tailscale")).ok_or_else(|| {
+                    anyhow::anyhow!("usage: mars pair --via <ngrok|tailscale>")
+                })?;
+                serve::set_reach(via)?;
+                println!("this machine is now reached through {via}.");
             }
             if has("--check") {
                 return serve::check_main(session);
@@ -9033,6 +9056,122 @@ fi
         let url = checks2.iter().find(|c| c.name == "stable URL").expect("no stable URL check");
         assert!(matches!(url.state, CheckState::Ok(_)), "a configured domain read as unset");
         assert!(checks.iter().any(|c| c.name == "ngrok"), "ngrok was not checked at all");
+
+        // ONE NGROK ADDRESS, SHARED BY MACHINE.
+        //
+        // A link names its machine in the path, and everything built on a base follows it there.
+        assert!(serve::routable("m5e6f7a8b") && !serve::routable("mars") && !serve::routable("m12") && !serve::routable("mZZZZZZZ"));
+        assert!(!serve::routable(&format!("m{}", "a".repeat(41))), "an id longer than the rule admits was called routable");
+        let shared = serve::shared_base("https://calm-otter-example.ngrok-free.dev/", "m5e6f7a8b");
+        assert_eq!(shared, "https://calm-otter-example.ngrok-free.dev/m/m5e6f7a8b");
+        assert_eq!(serve::ws_endpoint(&shared), "wss://calm-otter-example.ngrok-free.dev/m/m5e6f7a8b/ws");
+        // The rule passes on only Mars's own shape, only to Mars's own names, never the holder's.
+        let rule = serve::front_policy("m5e6f7a8b");
+        let exprs = rule["on_http_request"][0]["expressions"].as_array().expect("no conditions on the rule");
+        assert_eq!(exprs.len(), 2);
+        assert!(exprs[0].as_str().is_some_and(|e| e.contains("^/m/m[0-9a-f]{6,40}/")), "the rule admits a path that is not a machine id");
+        assert!(exprs[1].as_str().is_some_and(|e| e.starts_with('!') && e.contains("/m/m5e6f7a8b/")), "the holder would forward its own traffic");
+        let action = &rule["on_http_request"][0]["actions"][0];
+        assert_eq!(action["type"], "forward-internal");
+        assert!(action["config"]["url"].as_str().is_some_and(|u| u.starts_with("https://mars-${") && u.ends_with(".internal")), "a target outside Mars's own names");
+        // An adopted agent's endpoint: the rule is there, missing, or the endpoint is not ours.
+        {
+            let me = "m5e6f7a8b";
+            let public = "https://calm-otter-example.ngrok-free.dev";
+            let ep = |policy: Option<&str>, port: u16| serde_json::json!({ "endpoints": [{
+                "name": "command_line", "url": public, "upstream": { "url": format!("http://127.0.0.1:{port}") },
+                "traffic_policy": policy,
+            }] }).to_string();
+            let rule = serde_json::to_string(&serve::front_policy(me)).unwrap();
+            assert_eq!(serve::front_rule(&ep(None, 8787), public, me, 8787), serve::FrontRule::Missing("command_line".into()),
+                "an agent from before sharing holds the address with no rule, and was taken as fine");
+            assert_eq!(serve::front_rule(&ep(Some(&rule), 8787), public, me, 8787), serve::FrontRule::Present);
+            assert_eq!(serve::front_rule(&ep(Some(&serde_json::to_string(&serve::front_policy("m1a2b3c4d")).unwrap()), 8787), public, me, 8787),
+                serve::FrontRule::Missing("command_line".into()), "another machine's rule would forward this machine's own path away");
+            assert_eq!(serve::front_rule(&ep(None, 3000), public, me, 8787), serve::FrontRule::Absent, "an endpoint to another port is not ours to change");
+            assert_eq!(serve::front_rule("not json", public, me, 8787), serve::FrontRule::Absent);
+        }
+        assert_eq!(serve::private_url("m5e6f7a8b"), "https://mars-m5e6f7a8b.internal");
+        // ngrok's own line when the address is held — captured from a real agent, host renamed.
+        // It is the only place a machine that did not get the address learns what it is.
+        let held = r#"t=2026-12-13T22:47:52+0530 lvl=eror msg="session closing" obj=tunnels.session err="failed to start tunnel: The endpoint 'https://calm-otter-example.ngrok-free.dev' is already online. Either\n1. stop your existing endpoint first, or\n2. start both endpoints with `--pooling-enabled` to load balance between them.\r\n\r\nERR_NGROK_334\r\n""#;
+        let fail = serve::ngrok_error_in(held).expect("ngrok's refusal was not read");
+        assert_eq!(fail.code, Some(334));
+        assert_eq!(serve::held_address(&fail.detail).as_deref(), Some("https://calm-otter-example.ngrok-free.dev"));
+        assert_eq!(serve::held_address("The endpoint 'https://mars-m5e6f7a8b.internal' is already online"), None, "a private endpoint was taken for the address");
+        assert_eq!(serve::held_address("no address in this sentence"), None);
+        assert!(serve::explain_ngrok_error(Some(18021), "").contains("three"), "the endpoint limit is not explained as three machines");
+        // One endpoint a machine, the address preferred.
+        use serve::SharedStep::*;
+        assert_eq!(serve::shared_step(true, false), Rest);
+        assert_eq!(serve::shared_step(true, true), DropPrivate);
+        assert_eq!(serve::shared_step(false, true), Claim);
+        assert_eq!(serve::shared_step(false, false), Claim);
+
+        // TAILSCALE GIVES EACH MACHINE ITS OWN. Read from Tailscale's documented JSON.
+        let up = r#"{"BackendState":"Running","Self":{"DNSName":"probe.tail1234.ts.net."}}"#;
+        assert_eq!(serve::tailscale_name(up).as_deref(), Ok("probe.tail1234.ts.net"));
+        assert!(serve::tailscale_name(r#"{"BackendState":"NeedsLogin","Self":{"DNSName":""}}"#).is_err_and(|e| e.contains("not signed in")));
+        assert!(serve::tailscale_name(r#"{"BackendState":"Running","Self":{"DNSName":""}}"#).is_err_and(|e| e.contains("MagicDNS")));
+        let on = |hostport: &str, to: u16| format!(r#"{{"TCP":{{"443":{{"HTTPS":true}}}},"Web":{{"{hostport}":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{to}"}}}}}}}},"AllowFunnel":{{"{hostport}":true}}}}"#);
+        assert_eq!(serve::funnel_base(&on("probe.tail1234.ts.net:443", 8787), 8787).as_deref(), Some("https://probe.tail1234.ts.net"));
+        assert_eq!(serve::funnel_base(&on("probe.tail1234.ts.net:8443", 8787), 8787).as_deref(), Some("https://probe.tail1234.ts.net:8443"));
+        assert_eq!(serve::funnel_base(&on("probe.tail1234.ts.net:443", 3000), 8787), None, "somebody else's published port was taken for the bridge");
+        assert_eq!(serve::funnel_base("{}", 8787), None);
+        // Served on the tailnet only is not published: a phone off the tailnet cannot reach it.
+        assert_eq!(serve::funnel_base(r#"{"Web":{"probe.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8787"}}}}}"#, 8787), None);
+        assert_eq!(serve::free_funnel_port("{}"), Some(443));
+        assert_eq!(serve::free_funnel_port(&on("probe.tail1234.ts.net:443", 3000)), Some(8443), "would publish over something already on 443");
+
+        // …and the whole path, against a stand-in for the `tailscale` command that answers as the
+        // documentation says the real one does. A stand-in, so this proves Mars's half only.
+        #[cfg(unix)]
+        {
+            let fake = cfg_dir.join("faketailscale");
+            std::fs::create_dir_all(&fake)?;
+            std::fs::write(fake.join("status.json"), up)?;
+            std::fs::write(fake.join("serve.json"), on("probe.tail1234.ts.net:443", 3000))?;
+            std::fs::write(fake.join("tailscale"), concat!(
+                "#!/bin/sh\nd=\"$(dirname \"$0\")\"\ncase \"$1 $2\" in\n",
+                "  \"version \"*) echo 1.80.0 ;;\n",
+                "  \"status --json\") cat \"$d/status.json\" ;;\n",
+                "  \"funnel status\") cat \"$d/serve.json\" ;;\n",
+                "  \"funnel --bg\") echo \"$3 $4\" >> \"$d/asked\"\n",
+                "    printf '{\"Web\":{\"probe.tail1234.ts.net:8443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:%s\"}}}},\"AllowFunnel\":{\"probe.tail1234.ts.net:8443\":true}}' \"$4\" > \"$d/serve.json\" ;;\n",
+                "esac\n",
+            ))?;
+            sys::fsperm::make_executable(&fake.join("tailscale"))?;
+            let real_path = std::env::var_os("PATH");
+            std::env::set_var("PATH", format!("{}:{}", fake.display(), real_path.clone().unwrap_or_default().to_string_lossy()));
+            std::env::set_var("MARS_REACH", "tailscale");
+            assert!(serve::reach_is_tailscale());
+            // 443 already carries something of the machine's own, so the bridge goes on 8443.
+            let base = serve::tailscale_base(8787)?;
+            assert_eq!(base, "https://probe.tail1234.ts.net:8443");
+            assert_eq!(std::fs::read_to_string(fake.join("asked"))?.trim(), "--https=8443 8787", "Tailscale was asked for the wrong thing");
+            // Already published: asked for nothing more.
+            assert_eq!(serve::tailscale_base(8787)?, base);
+            assert_eq!(std::fs::read_to_string(fake.join("asked"))?.lines().count(), 1, "a published bridge was published again");
+            let checks = preflight_bridge(Some("probe"));
+            assert!(checks.iter().any(|c| c.name == "public address" && matches!(c.state, CheckState::Ok(_))), "the check did not see the published bridge");
+            assert!(!checks.iter().any(|c| c.name == "ngrok"), "a Tailscale machine was checked for ngrok");
+            // Not signed in: the answer is the command that fixes it, not a tunnel that never comes.
+            std::fs::write(fake.join("status.json"), r#"{"BackendState":"NeedsLogin","Self":{"DNSName":""}}"#)?;
+            std::fs::write(fake.join("serve.json"), "{}")?;
+            let why = serve::tailscale_base(8787).expect_err("a signed-out machine got an address").to_string();
+            assert!(why.contains("tailscale up"), "no next step for a signed-out machine: {why}");
+            // And the choice is remembered where a supervised bridge finds it.
+            std::env::remove_var("MARS_REACH");
+            serve::set_reach("tailscale")?;
+            assert_eq!(serve::reach_choice().as_deref(), Some("tailscale"));
+            serve::set_reach("ngrok")?;
+            assert!(!serve::reach_is_tailscale(), "choosing ngrok did not stick");
+            match real_path {
+                Some(p) => std::env::set_var("PATH", p),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+        println!("[selfcheck] rover: one ngrok address is shared by machine, and Tailscale gives each its own ... PASS");
 
         // …and hand HOME back, so nothing after this block writes into a temp directory either.
         match real_home {
