@@ -31,7 +31,7 @@ There is no account and no cloud service holding your data. The QR carries a one
 | | Why | Without it |
 |---|---|---|
 | `mars` built with the `web` feature | the bridge lives behind it | `mars pair` exits telling you to rebuild |
-| **ngrok** + a free authtoken | the public tunnel your phone reaches | pairing works on your LAN only |
+| **ngrok** + a free authtoken, or **Tailscale** | the public address your phone reaches ([which one](#how-your-phone-reaches-a-machine)) | pairing works on your LAN only |
 | **Claude Code** (`claude` on PATH) | Rover chat and the manager agent | terminals and the board still work; the agent parts stay dark |
 
 Claude Code is optional. Rover is a useful phone terminal without it — you just don't get the
@@ -414,6 +414,88 @@ mars pair --domain your-name.ngrok-free.dev
 It is stored in `~/.mars/config.json`, so a new shell and a supervised bridge both see it. After
 this the QR survives restarts and reboots.
 
+## How your phone reaches a machine
+
+A phone needs a public, secure address for each machine. There are two ways to get one, and a
+machine uses whichever you set up. Rover does not care which: a pairing link carries the address,
+and machines reached either way sit side by side in the app.
+
+| | ngrok | Tailscale |
+|---|---|---|
+| Address | one per account, shared by your machines | one per machine |
+| Machines at once | 3 on the free plan | no limit of three |
+| To install | ngrok, on each machine | Tailscale, on each machine |
+| On the phone | nothing | nothing |
+| Chosen with | the default | `mars pair --via tailscale` |
+
+`mars pair --check` says which is in use on a machine and what is missing.
+
+### ngrok: up to three machines on one account
+
+```bash
+brew install ngrok                       # or https://ngrok.com/download
+ngrok config add-authtoken <token>       # free, from dashboard.ngrok.com
+mars pair
+```
+
+Do the same on a second and a third machine with the same authtoken. A free ngrok account has one
+address, and your machines share it: the first bridge to start holds the address, the others stand
+behind it, and each pairing link names its machine in the path
+(`wss://<name>.ngrok-free.dev/m/<machine id>/ws`). `mars pair` says which of the two a machine is:
+
+```
+shared ngrok address — this machine holds it; up to three machines on this ngrok account can be paired at once
+shared ngrok address — another machine on this ngrok account holds it, and this one is reached through it (three machines at most)
+```
+
+What to expect:
+
+- **Three is ngrok's limit.** A free account (and the first paid plan) may have three endpoints
+  online, and each machine uses one. A fourth is refused with `ERR_NGROK_18021`; give it an
+  account of its own with `mars pair --own-ngrok`, or move to Tailscale.
+- **If the machine holding the address is shut,** the others are unreachable for a short while,
+  until one of them takes the address over (they try every 20 seconds). Paired phones reconnect by
+  themselves.
+- **Every machine must run a Mars that shares.** A machine behind an older Mars is told so at
+  start: *the machine that holds this address runs a Mars from before machines could share one*.
+  Upgrade that machine and restart its bridge.
+- **One monthly allowance.** ngrok counts requests and data per account, so three machines share
+  it.
+- **Links from before this change** have no machine in the path. They keep working for whichever
+  machine holds the address; re-scan a machine that is behind.
+
+### Tailscale: an address for every machine
+
+```bash
+# install from https://tailscale.com/download, then on each machine:
+tailscale up                             # sign in
+mars pair --via tailscale
+```
+
+Mars asks Tailscale for the machine's name (`<machine>.<tailnet>.ts.net`), has it publish the
+bridge's port with Funnel, and prints the usual link on that name. The choice is remembered in
+`~/.mars/config.json`; `mars pair --via ngrok` goes back.
+
+What to expect:
+
+- **The first time, Tailscale needs your approval** for HTTPS certificates and Funnel on your
+  tailnet. `mars pair` prints the link Tailscale gives for it; approve, then run `mars pair` again.
+  A new name can take up to ten minutes to answer publicly.
+- **On Linux,** let your user manage what Tailscale publishes, once:
+  `sudo tailscale set --operator=$USER`.
+- **On a Mac,** the Tailscale app does not put `tailscale` on PATH. Mars looks inside the app for
+  it. Tailscale's own pages disagree on which Mac build supports Funnel; if `mars pair` reports
+  that Tailscale would not publish the bridge, install the command-line build
+  (`brew install tailscale`).
+- **The machine's name becomes public.** Certificates are listed in public logs, so the address can
+  be found. The pairing token is still what lets anyone in.
+- **If 443 is already used** by something you publish with Tailscale, Mars uses 8443 or 10000
+  rather than replace it, and the link carries that port.
+- Funnel is still labelled beta by Tailscale and has bandwidth limits it does not publish.
+
+This path is written against Tailscale's documented command output and checked with a stand-in for
+the command. It has not yet been run against a live tailnet.
+
 ## A host that already runs ngrok
 
 Mars never uses a tunnel that does not forward to its own bridge port. If another agent is
@@ -608,6 +690,7 @@ mars pair --all                # offer the machine, not one session
 mars pair --check              # preflight, with fixes
 mars pair --link               # reprint the link
 mars pair --own-ngrok          # give Rover an ngrok account of its own
+mars pair --via tailscale      # reach this machine through Tailscale (or: --via ngrok)
 mars pair --domain <d>         # pin the tunnel URL
 mars qr [--all]                # just the code, for a camera
 mars pair --supervise          # hand the bridge to launchd
@@ -638,6 +721,7 @@ mars reboot [name]             # restart onto the installed binary
 | `MARS_NGROK_CONFIG` | an ngrok config file of Mars's own, passed as `--config` to the agent it starts; overrides the one `--own-ngrok` recorded |
 | `NGROK_AUTHTOKEN` | read by ngrok itself — a second account for the bridge without touching the default config |
 | `MARS_NGROK_ATTACH` | `0` stops the bridge adding its endpoint to another ngrok agent; it starts its own instead |
+| `MARS_REACH` | `ngrok` or `tailscale` for one run, over what `mars pair --via` remembered |
 | `MARS_ROVER_MODEL` | model for Rover chat (default `claude-sonnet-5`) |
 | `MARS_ROVER_EFFORT` | effort for Rover chat (default `medium`) |
 | `MARS_BRIDGE_PORT` | port the bridge listens on (default `8787`; values ≤1024 ignored) |

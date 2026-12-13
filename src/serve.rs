@@ -930,6 +930,10 @@ pub fn serve_main(session_arg: Option<String>) -> Result<()> {
     }
     let app_url = pair_link(&session, &base, "rover")?;
     let endpoint = ws_endpoint(&base);
+    let holds = holds_address(port, &base);
+    if holds.is_some() {
+        keep_shared(port, base.clone());
+    }
 
     // Prove the path before showing a QR. A QR that cannot work is worse than an error: it moves
     // the failure onto a device with no diagnostics.
@@ -970,6 +974,10 @@ pub fn serve_main(session_arg: Option<String>) -> Result<()> {
     } else {
         print_checks("bridge", &checked);
     }
+    // "Reachable" above means something answered. On an address machines share, say who.
+    if let Some(why) = direct_base().is_none().then(|| answered_elsewhere(&base)).flatten() {
+        println!("{}", tunnel_warning(&why));
+    }
     println!();
 
     print_wordmark();
@@ -990,7 +998,9 @@ pub fn serve_main(session_arg: Option<String>) -> Result<()> {
     // it saw last time, which is the thing the reader actually cares about.
     let url_note = crate::sys::paths::home_dir().map(|h| h.join(".mars/serve.url"));
     let previous = url_note.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
-    let same_as_before = previous.as_deref().map(str::trim) == Some(endpoint.as_str());
+    // A link that now names its machine is the same address as the one that did not.
+    let plain = |e: &str| e.replace(&machine_route(&crate::session::machine_id()), "");
+    let same_as_before = previous.as_deref().map(|p| plain(p.trim())) == Some(plain(&endpoint));
     if let Some(p) = &url_note {
         let _ = std::fs::write(p, &endpoint);
     }
@@ -1002,6 +1012,11 @@ pub fn serve_main(session_arg: Option<String>) -> Result<()> {
         println!("  \x1b[38;5;208mthe URL changed since last start\x1b[0m — paired phones need to re-scan");
     } else {
         println!("  \x1b[38;5;244mfirst pairing\x1b[0m — the next start will report whether this URL held");
+    }
+    match holds {
+        Some(true) => println!("  \x1b[38;5;244mshared ngrok address\x1b[0m — this machine holds it; up to three machines on this account can be paired at once"),
+        Some(false) => println!("  \x1b[38;5;244mshared ngrok address\x1b[0m — another machine on this ngrok account holds it, and this one is reached through it (three machines at most)"),
+        None => {}
     }
     println!("  bridge live · Ctrl-C to stop");
     println!("  {app_url}");
@@ -1305,15 +1320,77 @@ fn brief_rows() -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// A Mars bridge answered: is it this one?
+///
+/// It used to be enough that one did. Then two machines on one ngrok account printed links to the
+/// same address, the check passed on both, and one of them was unreachable for a day with every
+/// local reading green.
+fn whose_bridge(r: &ureq::Response, base: &str) -> Result<(), TunnelFault> {
+    let me = crate::session::machine_id();
+    let behind = holds_address(default_port(), base) == Some(false);
+    match r.header(MACHINE_HEADER) {
+        Some(m) if m == me => Ok(()),
+        Some(m) => Err(TunnelFault {
+            why: format!("that URL is answered by another machine's bridge ({m}), not this one ({me})"),
+            remedy: vec![
+                "   Both machines are using one address and it leads to the other one, so a link".into(),
+                "   printed here cannot work. Upgrade Mars on both and restart both bridges — they".into(),
+                "   then share the address — or give this machine its own:  mars pair --own-ngrok".into(),
+            ],
+        }),
+        // No name in the answer is a bridge from before bridges said who they were. Holding the
+        // address, that is this machine's own bridge, not yet restarted. Behind it, it is the
+        // holder — and a holder that old has no rule to pass anything on with.
+        None if behind => Err(TunnelFault {
+            why: "the machine that holds this address runs a Mars from before machines could share one, so nothing sent here reaches this machine".into(),
+            remedy: vec![
+                "   Upgrade Mars on that machine and restart its bridge (`mars upgrade`, then".into(),
+                "   `mars pair`), or give this machine its own address:  mars pair --own-ngrok".into(),
+            ],
+        }),
+        None => Ok(()),
+    }
+}
+
+fn not_passed_on() -> TunnelFault {
+    TunnelFault {
+        why: "this address is held by another agent on the same ngrok account, and it is not passing this machine's traffic on".into(),
+        remedy: vec![
+            "   If the holder is one of your machines, upgrade Mars there and restart its bridge.".into(),
+            "   If it is another service, this machine needs its own address:  mars pair --own-ngrok".into(),
+        ],
+    }
+}
+
+/// Only the faults that mean THIS LINK LEADS SOMEWHERE ELSE.
+///
+/// Silence from here proves nothing (a hairpin fails behind a VPN while phones connect), which is
+/// why a start never refuses on it. An answer from the wrong place is different: it is an answer,
+/// it has been to the edge and back, and it says the link on screen cannot work.
+fn answered_elsewhere(base: &str) -> Option<TunnelFault> {
+    let probe = format!("{}/ws", base.trim_end_matches('/'));
+    let r = match ureq::get(&probe).timeout(Duration::from_secs(6)).call() {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(_) => return None,
+    };
+    if r.header(BRIDGE_HEADER).is_some() {
+        return whose_bridge(&r, base).err();
+    }
+    (holds_address(default_port(), base) == Some(false)).then(not_passed_on)
+}
+
 fn tunnel_answers(base: &str) -> Result<(), TunnelFault> {
     let ours = |r: &ureq::Response| r.header(BRIDGE_HEADER).is_some();
     // The socket's own path, not the root: on a domain shared by path, `/ws` is the one route
     // guaranteed to reach the bridge, and the root belongs to whatever else lives there.
     let probe = format!("{}/ws", base.trim_end_matches('/'));
     match ureq::get(&probe).timeout(Duration::from_secs(6)).call() {
-        Ok(r) if ours(&r) => Ok(()),
+        Ok(r) if ours(&r) => whose_bridge(&r, base),
         // A status code is still an answer, and our own bridge may legitimately return one.
-        Err(ureq::Error::Status(_, r)) if ours(&r) => Ok(()),
+        Err(ureq::Error::Status(_, r)) if ours(&r) => whose_bridge(&r, base),
+        // Behind a shared address, an answer that is not a bridge at all is the holder's side
+        // failing to pass this machine's traffic on — not this machine's tunnel.
+        Ok(_) | Err(ureq::Error::Status(_, _)) if holds_address(default_port(), base) == Some(false) => Err(not_passed_on()),
         // Something is there but did not identify itself. Two very different causes, and naming
         // both is what keeps this from being ignored: a bridge older than this header looks
         // exactly like ngrok's edge answering for a bridge that has gone.
@@ -1506,11 +1583,25 @@ pub fn pick_tunnel(tunnels: &[NgrokTunnel], port: u16, domain: Option<&str>) -> 
 fn tunnel_state() -> TunnelState {
     let port = default_port();
     let domain = std::env::var("MARS_NGROK_DOMAIN").ok().filter(|d| !d.trim().is_empty()).or_else(ngrok_domain);
+    if reach_is_tailscale() {
+        return tailscale_running_base(port).map(TunnelState::Ours).unwrap_or(TunnelState::None);
+    }
+    let me = crate::session::machine_id();
+    let private = private_url(&me);
     let mut foreign: Option<TunnelState> = None;
     for api in ngrok_api_candidates() {
         let Some(tunnels) = read_ngrok_agent(&api) else { continue };
+        // Behind a shared address: the agent lists only the private endpoint, and the address
+        // itself is what the bridge announced when it started.
+        if tunnels.iter().any(|t| t.public_url == private && tunnel_is_ours(t, port, None)) {
+            if let Some(base) = announced_base().filter(|b| b.ends_with(&machine_route(&me))) {
+                return TunnelState::Ours(base);
+            }
+        }
         if let Some(url) = pick_tunnel(&tunnels, port, domain.as_deref()) {
-            return TunnelState::Ours(url);
+            // Holding the address: a link names the machine if the bridge started with the rule.
+            let shared = shared_base(&url, &me);
+            return TunnelState::Ours(if announced_base().as_deref() == Some(shared.as_str()) { shared } else { url });
         }
         if foreign.is_none() {
             foreign = Some(TunnelState::Foreign {
@@ -1967,6 +2058,9 @@ fn start_tunnel(local_port: u16) -> Result<(Option<std::process::Child>, String,
         crate::session::debug_log(&format!("[rover] direct bridge at {base} — no tunnel"));
         return Ok((None, base, None));
     }
+    if reach_is_tailscale() {
+        return tailscale_base(local_port).map(|base| (None, base, None));
+    }
     // ADOPT before spawning. A bridge that died (or exec-replaced itself) can leave its ngrok
     // child running with the tunnel intact — in which case a fresh spawn collides with it, which
     // serially killed every bridge restart one night. If a live agent already fronts a tunnel TO
@@ -2010,8 +2104,8 @@ fn start_tunnel(local_port: u16) -> Result<(Option<std::process::Child>, String,
     if let Some(why) = taken {
         return account_or_explain(local_port, &why);
     }
-    match spawn_agent(local_port, pinned.as_deref(), own.as_deref()) {
-        Ok((child, url)) => Ok((Some(child), url, None)),
+    match spawn_shared(local_port, pinned.as_deref(), own.as_deref()) {
+        Ok((child, base)) => Ok((Some(child), base, None)),
         // Next to another agent, a failure on the machine's default account is the case a second
         // account fixes. Offer it rather than describing it.
         Err(f) if foreign.is_some() && !has_own => {
@@ -2073,6 +2167,11 @@ pub fn explain_ngrok_error(code: Option<u32>, detail: &str) -> String {
             code.unwrap_or_default()
         ),
         Some(108) => "this ngrok account already runs as many agents as its plan allows (ERR_NGROK_108)".into(),
+        Some(18021) => "this ngrok account already has as many endpoints online as its plan allows \
+                        (ERR_NGROK_18021). On the free plan that is three, and each machine sharing \
+                        the account's address uses one, so three machines is the limit. Stop one, \
+                        or give this machine an account of its own: mars pair --own-ngrok"
+            .into(),
         Some(334) => "this account's domain is already online on another agent (ERR_NGROK_334). On the free \
                       plan an account has exactly one domain, so this account cannot give Rover one"
             .into(),
@@ -2108,7 +2207,7 @@ pub fn ngrok_error_in(line: &str) -> Option<SpawnFail> {
 /// Start an ngrok agent of Mars's own for the bridge. Returns as soon as the agent reports a URL,
 /// or fails as soon as it reports an `ERR_NGROK_` — which on an account that cannot serve the
 /// tunnel arrives in about a second, where waiting for a URL took 25.
-fn spawn_agent(local_port: u16, domain: Option<&str>, config: Option<&str>) -> std::result::Result<(std::process::Child, String), SpawnFail> {
+fn spawn_agent(local_port: u16, domain: Option<&str>, config: Option<&str>, policy: Option<&std::path::Path>) -> std::result::Result<(std::process::Child, String), SpawnFail> {
     let fail = |detail: &str| SpawnFail { code: None, detail: detail.to_string() };
     // An explicit loopback upstream, so the agent's own API reports exactly the address
     // `tunnel_is_ours` looks for, and the next `mars pair` recognises this tunnel as Mars's.
@@ -2125,6 +2224,10 @@ fn spawn_agent(local_port: u16, domain: Option<&str>, config: Option<&str>) -> s
     if let Some(cfg) = config {
         args.push("--config".into());
         args.push(cfg.to_string());
+    }
+    if let Some(p) = policy {
+        args.push("--traffic-policy-file".into());
+        args.push(p.to_string_lossy().into_owned());
     }
     args.extend(["--log".into(), "stdout".into(), "--log-format".into(), "logfmt".into()]);
     let mut child = Command::new("ngrok")
@@ -2193,6 +2296,429 @@ fn spawn_agent(local_port: u16, domain: Option<&str>, config: Option<&str>) -> s
             ))
         }
     }
+}
+
+// ONE ADDRESS, UP TO THREE MACHINES.
+//
+// A free ngrok account has one address. Every machine on that account used to claim it; the first
+// got it, and the rest printed pairing links that led to the first machine's bridge, which refused
+// their token. The link looked right and the phone called the machine dead.
+//
+// Now each machine holds exactly ONE endpoint, and which one says what it is:
+//
+//   · the address itself, with a rule on it: a request for `/m/<machine>/…` that is not for the
+//     holder is passed to that machine's private endpoint; everything else is the holder's own.
+//   · a private endpoint named after the machine, which nothing but that rule can reach.
+//
+// A link always names its machine (`…/m/<machine>/ws`), so it goes on working whichever of the two
+// its machine holds today. The bridge takes a connection on any path, so nothing else has to move.
+//
+// THREE is ngrok's number, not ours. A free account (and the first paid plan) may have three
+// endpoints online and a private one counts: measured against a free account, the fourth was
+// refused with ERR_NGROK_18021. One endpoint a machine is what makes three machines fit.
+//
+// The holder is whoever got there first. When it goes the address goes with it, so every machine
+// keeps itself at one endpoint and prefers the address (`keep_shared`): a machine behind takes the
+// address over when it is free, and drops its private endpoint the moment it has.
+
+/// The header that says WHICH bridge answered. `BRIDGE_HEADER` proves a Mars bridge is there; on
+/// an address several machines can stand behind, that is no longer the same as proving it is this
+/// one.
+const MACHINE_HEADER: &str = "X-Mars-Machine";
+
+/// Pure: a machine id the rule can route to. The rule builds a hostname out of the request's
+/// path, so the shape is pinned at both ends: nothing but `m` and hex ever becomes a target.
+pub fn routable(machine: &str) -> bool {
+    let hex = machine.strip_prefix('m').unwrap_or("");
+    (6..=40).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Pure: the path that names a machine on a shared address.
+pub fn machine_route(machine: &str) -> String {
+    format!("/m/{machine}")
+}
+
+/// Pure: what a link is built on when the address is shared — `https://host/m/<machine>`.
+pub fn shared_base(public: &str, machine: &str) -> String {
+    format!("{}{}", public.trim_end_matches('/'), machine_route(machine))
+}
+
+/// Pure: the private endpoint a machine behind the address is reached through.
+pub fn private_url(machine: &str) -> String {
+    format!("https://mars-{machine}.internal")
+}
+
+/// Pure: the rule the holder of the address carries.
+///
+/// Two conditions, both needed. The first admits only a path that names a machine in Mars's own
+/// shape, so a request can never be steered at some other private endpoint the account has
+/// (`/m/db/` does not become `db.internal`). The second leaves the holder's own traffic alone: it
+/// has no private endpoint to forward to, because its one endpoint is the address.
+pub fn front_policy(machine: &str) -> serde_json::Value {
+    serde_json::json!({
+        "on_http_request": [{
+            "expressions": [
+                r#"req.url.path.matches("^/m/m[0-9a-f]{6,40}/")"#,
+                format!(r#"!req.url.path.startsWith("/m/{machine}/")"#),
+            ],
+            "actions": [{
+                "type": "forward-internal",
+                "config": { "url": r#"https://mars-${req.url.path.split("/")[2]}.internal"# },
+            }],
+        }],
+    })
+}
+
+/// Pure: the address ngrok says somebody else holds, out of its own ERR_NGROK_334 sentence
+/// ("The endpoint 'https://name.ngrok-free.dev' is already online"). It is the only place a
+/// machine that did not get the address can learn what the address is.
+pub fn held_address(detail: &str) -> Option<String> {
+    let host = detail.split_once("'https://")?.1.split('\'').next()?.trim_end_matches('/');
+    (!host.is_empty() && !host.ends_with(".internal")).then(|| format!("https://{host}"))
+}
+
+fn write_front_policy(machine: &str) -> Option<std::path::PathBuf> {
+    let path = crate::sys::paths::home_dir()?.join(".mars").join("tunnel-policy.json");
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    std::fs::write(&path, front_policy(machine).to_string()).ok()?;
+    Some(path)
+}
+
+/// Start Mars's own agent on an address that may be shared: holding it if nobody does, behind it
+/// if somebody does. Returns the base a link is built on.
+fn spawn_shared(local_port: u16, domain: Option<&str>, config: Option<&str>) -> std::result::Result<(std::process::Child, String), SpawnFail> {
+    let me = crate::session::machine_id();
+    let Some(policy) = routable(&me).then(|| write_front_policy(&me)).flatten() else {
+        return spawn_agent(local_port, domain, config, None);
+    };
+    match spawn_agent(local_port, domain, config, Some(&policy)) {
+        Ok((child, url)) => Ok((child, shared_base(&url, &me))),
+        Err(f) if f.code == Some(334) => {
+            let named = domain.map(|d| format!("https://{}", bare_host(d)));
+            let Some(public) = held_address(&f.detail).or(named) else { return Err(f) };
+            crate::session::debug_log(&format!("[rover] {public} is held by another agent — going behind it as {}", private_url(&me)));
+            let (child, _) = spawn_agent(local_port, Some(&private_url(&me)), config, None)?;
+            Ok((child, shared_base(&public, &me)))
+        }
+        // An account that will not take the rule still gets the tunnel it always had. Not for a
+        // rejected token or a full agent count: the same start would fail the same way.
+        Err(f) if f.code.is_some_and(|c| !matches!(c, 105 | 107 | 108 | 4018)) => {
+            crate::session::debug_log(&format!("[rover] ngrok would not start with the sharing rule ({}) — starting without it", f.explain()));
+            spawn_agent(local_port, domain, config, None)
+        }
+        Err(f) => Err(f),
+    }
+}
+
+/// The base this bridge last announced, from the note it leaves at every start.
+///
+/// The agent can say which endpoint this machine holds. It cannot say what the address is when
+/// the machine is behind it, nor whether the rule is on when the machine holds it; the bridge
+/// knew both when it printed its link, and every later reader is checked from outside anyway.
+fn announced_base() -> Option<String> {
+    let note = std::fs::read_to_string(crate::sys::paths::home_dir()?.join(".mars/serve.url")).ok()?;
+    let b = note.trim().strip_suffix("/ws")?;
+    Some(b.replacen("wss://", "https://", 1).replacen("ws://", "http://", 1))
+}
+
+/// Which of the two endpoints this machine holds on a shared address: `Some(true)` the address,
+/// `Some(false)` a private endpoint behind it, `None` when the base is not a shared one.
+fn holds_address(port: u16, base: &str) -> Option<bool> {
+    let me = crate::session::machine_id();
+    if !base.ends_with(&machine_route(&me)) {
+        return None;
+    }
+    let private = private_url(&me);
+    let behind = ngrok_api_candidates().iter().any(|api| {
+        read_ngrok_agent(api).is_some_and(|ts| ts.iter().any(|t| t.public_url == private && tunnel_is_ours(t, port, None)))
+    });
+    Some(!behind)
+}
+
+/// Ask an agent for the address, with the rule on it. `Err` is ngrok's own reason.
+fn claim_front(api: &str, port: u16, public: &str, machine: &str) -> std::result::Result<String, String> {
+    post_endpoint(api, serde_json::json!({
+        "name": "mars-front",
+        "url": public,
+        "upstream": { "url": format!("http://127.0.0.1:{port}") },
+        "traffic_policy": front_policy(machine),
+    }))
+}
+
+fn post_endpoint(api: &str, body: serde_json::Value) -> std::result::Result<String, String> {
+    let resp = ureq::post(&format!("{api}/api/endpoints")).timeout(Duration::from_secs(20)).send_json(body);
+    let text = match resp {
+        Ok(r) => r.into_string().map_err(|e| e.to_string())?,
+        Err(ureq::Error::Status(_, r)) => r.into_string().map_err(|e| e.to_string())?,
+        Err(e) => return Err(e.to_string()),
+    };
+    parse_attach_response(&text)
+}
+
+/// Remove the endpoint an agent serves at `url`, by the name the agent gave it.
+fn drop_endpoint(api: &str, url: &str) {
+    let Ok(resp) = ureq::get(&format!("{api}/api/tunnels")).timeout(Duration::from_secs(3)).call() else { return };
+    let Ok(v) = resp.into_json::<serde_json::Value>() else { return };
+    for t in v["tunnels"].as_array().into_iter().flatten() {
+        let at = t["public_url"].as_str().map(|u| u.trim_end_matches('/'));
+        if let (true, Some(name)) = (at == Some(url), t["name"].as_str()) {
+            let _ = ureq::delete(&format!("{api}/api/endpoints/{name}")).timeout(Duration::from_secs(5)).call();
+        }
+    }
+}
+
+/// Pure: what a machine on a shared address should do next, from the two things it can see.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum SharedStep {
+    /// Holding the address and nothing else: as it should be.
+    Rest,
+    /// Holding both: a takeover that was cut short. Let the private one go.
+    DropPrivate,
+    /// Behind, or holding nothing: ask for the address.
+    Claim,
+}
+
+pub fn shared_step(holds_front: bool, holds_private: bool) -> SharedStep {
+    match (holds_front, holds_private) {
+        (true, false) => SharedStep::Rest,
+        (true, true) => SharedStep::DropPrivate,
+        (false, _) => SharedStep::Claim,
+    }
+}
+
+/// Keep this machine at one endpoint on a shared address, preferring the address itself.
+///
+/// The address belongs to whichever machine holds it, and that machine can be shut at any time —
+/// taking every machine behind it off the air, since the rule that reaches them lives on the
+/// endpoint that just went. So a machine behind asks for the address every `SHARED_RETAKE`. ngrok
+/// answers ERR_NGROK_334 for as long as a holder is there, which makes the asking safe: it can
+/// only succeed when there is nothing to take it from.
+fn keep_shared(port: u16, base: String) {
+    let me = crate::session::machine_id();
+    let Some(public) = base.strip_suffix(&machine_route(&me)).map(str::to_string) else { return };
+    let private = private_url(&me);
+    let ours = {
+        let private = private.clone();
+        move |ts: &[NgrokTunnel], front: bool| {
+            ts.iter().any(|t| tunnel_is_ours(t, port, None) && (t.public_url == private) != front)
+        }
+    };
+    // The agent that carries this bridge, found once: after a lost endpoint it may list nothing
+    // that points here, and it is still the agent to ask.
+    let Some(api) = ngrok_api_candidates().into_iter().find(|api| read_ngrok_agent(api).is_some_and(|ts| ours(&ts, true) || ours(&ts, false))) else {
+        return;
+    };
+    thread::spawn(move || loop {
+        thread::sleep(SHARED_RETAKE);
+        let Some(ts) = read_ngrok_agent(&api) else { continue };
+        match shared_step(ours(&ts, true), ours(&ts, false)) {
+            SharedStep::Rest => {}
+            SharedStep::DropPrivate => drop_endpoint(&api, &private),
+            SharedStep::Claim => match claim_front(&api, port, &public, &me) {
+                Ok(_) => {
+                    drop_endpoint(&api, &private);
+                    println!("  this machine now holds the shared address — the one that held it has gone");
+                    crate::session::debug_log(&format!("[rover] took over the shared address {public}"));
+                }
+                // Still held, and this machine has lost its own way in: go back behind.
+                Err(why) if why.contains("ERR_NGROK_334") && !ours(&ts, false) => {
+                    let again = post_endpoint(&api, serde_json::json!({
+                        "name": "mars-behind",
+                        "url": private,
+                        "upstream": { "url": format!("http://127.0.0.1:{port}") },
+                    }));
+                    if let Err(why) = again {
+                        crate::session::debug_log(&format!("[rover] could not go back behind the shared address: {why}"));
+                    }
+                }
+                Err(why) if why.contains("ERR_NGROK_334") => {}
+                Err(why) => crate::session::debug_log(&format!("[rover] could not take the shared address: {why}")),
+            },
+        }
+    });
+}
+
+const SHARED_RETAKE: Duration = Duration::from_secs(20);
+
+// REACHED THROUGH TAILSCALE.
+//
+// ngrok lends an account one address. Tailscale gives every machine a name of its own
+// (`<machine>.<tailnet>.ts.net`) with its own certificate, so two machines never contend for one.
+// Funnel is the part that makes that name answer from the public internet, which is what a phone
+// that is not on the tailnet needs.
+//
+// Tailscale runs as the system's own service and remembers what it was told to publish, so there
+// is no agent here to start, adopt or outlive: Mars asks for the machine's name, asks for the
+// port to be published, and builds the same link on it.
+//
+// WRITTEN AGAINST TAILSCALE'S DOCUMENTED COMMAND AND JSON, NOT A LIVE TAILNET. The readers below
+// are pure and checked against that documented shape; the first machine to run this for real is
+// the test of the rest.
+
+/// How this machine is reached, when somebody chose: `MARS_REACH` for one run, else the host
+/// config that `mars pair --via` writes.
+pub fn reach_choice() -> Option<String> {
+    if let Some(r) = std::env::var("MARS_REACH").ok().map(|r| r.trim().to_string()).filter(|r| !r.is_empty()) {
+        return Some(r);
+    }
+    let path = crate::sys::paths::home_dir()?.join(".mars").join("config.json");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    v["reach"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(String::from)
+}
+
+pub fn set_reach(via: &str) -> Result<()> {
+    set_host_config("reach", serde_json::json!(via))
+}
+
+/// ngrok unless told otherwise — it is what every machine paired so far runs. A machine that has
+/// Tailscale and no ngrok did not need to be asked.
+pub fn reach_is_tailscale() -> bool {
+    match reach_choice().as_deref() {
+        Some("tailscale") => true,
+        Some(_) => false,
+        None => tool_version("ngrok", "version").is_none() && tailscale_bin().is_some(),
+    }
+}
+
+/// The `tailscale` command. The Mac app does not put one on PATH by itself.
+fn tailscale_bin() -> Option<String> {
+    let app = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+    ["tailscale", app].into_iter().find(|b| tool_version(b, "version").is_some()).map(String::from)
+}
+
+/// Pure: this machine's name on its tailnet, from `tailscale status --json` — or, in words, why
+/// it has none yet.
+pub fn tailscale_name(status: &str) -> std::result::Result<String, String> {
+    let v: serde_json::Value = serde_json::from_str(status).map_err(|_| "Tailscale gave no status".to_string())?;
+    match v["BackendState"].as_str().unwrap_or("") {
+        "Running" => {}
+        "NeedsLogin" | "NoState" => return Err("Tailscale is installed but this machine is not signed in".into()),
+        "Stopped" => return Err("Tailscale is stopped on this machine".into()),
+        other => return Err(format!("Tailscale is not ready ({other})")),
+    }
+    let name = v["Self"]["DNSName"].as_str().unwrap_or("").trim_end_matches('.');
+    if name.is_empty() {
+        return Err("this machine has no name on its tailnet — turn MagicDNS on in the Tailscale admin console".into());
+    }
+    Ok(name.to_string())
+}
+
+/// Pure: where Funnel publishes the bridge, from `tailscale funnel status --json`.
+///
+/// Read out of what Tailscale says it serves rather than assumed, because the public port is not
+/// always 443: Funnel allows 443, 8443 and 10000, and a machine may already use the first.
+pub fn funnel_base(status: &str, port: u16) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(status).ok()?;
+    let to_bridge = |proxy: &str| {
+        let p = proxy.trim_end_matches('/');
+        p.ends_with(&format!("127.0.0.1:{port}")) || p.ends_with(&format!("localhost:{port}"))
+    };
+    v["AllowFunnel"].as_object()?.iter().filter(|(_, on)| on.as_bool() == Some(true)).find_map(|(hostport, _)| {
+        let handlers = v["Web"][hostport]["Handlers"].as_object()?;
+        handlers.values().any(|h| h["Proxy"].as_str().is_some_and(to_bridge))
+            .then(|| format!("https://{}", hostport.strip_suffix(":443").unwrap_or(hostport)))
+    })
+}
+
+/// Pure: a public port Funnel may use that this machine does not already serve something on.
+/// Publishing on a port in use would replace what is there, and it is not Mars's to replace.
+pub fn free_funnel_port(status: &str) -> Option<u16> {
+    let v: serde_json::Value = serde_json::from_str(status).unwrap_or_default();
+    let used = |p: u16| {
+        v["TCP"].get(p.to_string()).is_some()
+            || v["Web"].as_object().is_some_and(|w| w.keys().any(|k| k.ends_with(&format!(":{p}"))))
+    };
+    [443, 8443, 10000].into_iter().find(|p| !used(*p))
+}
+
+/// Run `tailscale …` and give it a limit. Turning Funnel on for the first time prints a link to
+/// approve it and then waits for the approval; a bridge under a supervisor has nobody to click.
+fn tailscale_run(bin: &str, args: &[&str], limit: Duration) -> std::result::Result<String, String> {
+    let log = crate::sys::paths::home_dir().map(|h| h.join(".mars").join("tailscale.out")).ok_or("no home directory")?;
+    let out = std::fs::File::create(&log).map_err(|e| e.to_string())?;
+    let err = out.try_clone().map_err(|e| e.to_string())?;
+    let mut child = Command::new(bin).args(args).stdin(Stdio::null()).stdout(out).stderr(err).spawn().map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if started.elapsed() < limit => thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                break None;
+            }
+        }
+    };
+    let said = std::fs::read_to_string(&log).unwrap_or_default().trim().to_string();
+    match status {
+        Some(s) if s.success() => Ok(said),
+        _ => Err(said),
+    }
+}
+
+/// Publish the bridge through Tailscale and return the base a link is built on.
+pub fn tailscale_base(port: u16) -> Result<String> {
+    let bin = tailscale_bin().ok_or_else(|| anyhow!(
+        "Tailscale is not installed on this machine. Install it from https://tailscale.com/download, \
+         sign in with `tailscale up`, then run `mars pair` again."
+    ))?;
+    let quick = Duration::from_secs(6);
+    let status = tailscale_run(&bin, &["status", "--json"], quick).map_err(|why| anyhow!("Tailscale did not answer: {why}"))?;
+    let name = tailscale_name(&status).map_err(|why| anyhow!("{why}. Run `tailscale up`, then `mars pair` again."))?;
+    let serving = tailscale_run(&bin, &["funnel", "status", "--json"], quick).unwrap_or_default();
+    if let Some(base) = funnel_base(&serving, port) {
+        return Ok(base);
+    }
+    let public = free_funnel_port(&serving).ok_or_else(|| anyhow!(
+        "Tailscale already publishes something on each port Funnel allows (443, 8443, 10000) on this \
+         machine. Free one with `tailscale funnel status`, or reach this machine through ngrok: \
+         `mars pair --via ngrok`."
+    ))?;
+    let https = format!("--https={public}");
+    let target = port.to_string();
+    if let Err(said) = tailscale_run(&bin, &["funnel", "--bg", &https, &target], Duration::from_secs(20)) {
+        anyhow::bail!(
+            "Tailscale would not publish the bridge. The first time, it needs HTTPS certificates and \
+             Funnel approved for your tailnet; it prints the link to do that:\n\n{said}\n\n\
+             Approve it, then run `mars pair` again. To do it by hand:  tailscale funnel --bg {https} {target}"
+        );
+    }
+    let serving = tailscale_run(&bin, &["funnel", "status", "--json"], quick).unwrap_or_default();
+    Ok(funnel_base(&serving, port).unwrap_or_else(|| match public {
+        443 => format!("https://{name}"),
+        p => format!("https://{name}:{p}"),
+    }))
+}
+
+/// The base of a bridge Tailscale is already publishing, if it is.
+fn tailscale_running_base(port: u16) -> Option<String> {
+    let bin = tailscale_bin()?;
+    let serving = tailscale_run(&bin, &["funnel", "status", "--json"], Duration::from_secs(6)).ok()?;
+    funnel_base(&serving, port)
+}
+
+/// What `mars pair --check` says about Tailscale, with the next step for each line.
+fn preflight_tailscale() -> Vec<Check> {
+    let mut out = Vec::new();
+    let Some(bin) = tailscale_bin() else {
+        out.push(Check::fail("tailscale", "not installed", "https://tailscale.com/download, then `tailscale up`"));
+        return out;
+    };
+    out.push(Check::ok("tailscale", tool_version(&bin, "version").unwrap_or_default()));
+    let quick = Duration::from_secs(6);
+    match tailscale_run(&bin, &["status", "--json"], quick).and_then(|s| tailscale_name(&s)) {
+        Ok(name) => out.push(Check::ok("signed in", name)),
+        Err(why) => {
+            out.push(Check::fail("signed in", why, "tailscale up"));
+            return out;
+        }
+    }
+    let port = default_port();
+    out.push(match tailscale_run(&bin, &["funnel", "status", "--json"], quick).ok().and_then(|s| funnel_base(&s, port)) {
+        Some(base) => Check::ok("public address", base),
+        None => Check::skip("public address", format!("not published yet — `mars pair` turns it on (tailscale funnel --bg {port})")),
+    });
+    out
 }
 
 // ROVER'S OWN NGROK ACCOUNT.
@@ -2342,7 +2868,7 @@ fn own_ngrok_setup(local_port: u16, why: Option<&str>) -> Result<(std::process::
         crate::sys::fsperm::restrict_file(&pending)?;
         let cfg = path.to_string_lossy().to_string();
         println!("  starting Rover's agent …");
-        match spawn_agent(local_port, None, Some(&pending.to_string_lossy())) {
+        match spawn_agent(local_port, None, Some(&pending.to_string_lossy()), None) {
             Ok((child, url)) => {
                 std::fs::rename(&pending, &path)?;
                 set_own_ngrok_config(&cfg)?;
@@ -2399,9 +2925,9 @@ fn serve_static(mut stream: TcpStream) -> Result<()> {
             if let Ok(bytes) = std::fs::read(&file) {
                 let ctype = content_type(rel);
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n{BRIDGE_HEADER}: {}\r\n\
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n{BRIDGE_HEADER}: {}\r\n{MACHINE_HEADER}: {}\r\n\
                      Content-Length: {}\r\nConnection: close\r\n\r\n",
-                    env!("CARGO_PKG_VERSION"), bytes.len(),
+                    env!("CARGO_PKG_VERSION"), crate::session::machine_id(), bytes.len(),
                 );
                 stream.write_all(head.as_bytes())?;
                 stream.write_all(&bytes)?;
@@ -2427,8 +2953,9 @@ fn serve_static(mut stream: TcpStream) -> Result<()> {
     // "tunnel not found" page is a perfectly good HTTP response, and without something of ours in
     // the answer, an edge that has lost its agent reads exactly like a working link.
     let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{BRIDGE_HEADER}: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{BRIDGE_HEADER}: {}\r\n{MACHINE_HEADER}: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         env!("CARGO_PKG_VERSION"),
+        crate::session::machine_id(),
         body.len(),
         body
     );
@@ -2532,6 +3059,10 @@ fn bridge_ws(stream: TcpStream, socket: &std::path::Path) -> Result<()> {
                         let _ = ws.send(Message::Text(
                             serde_json::json!({
                                 "t": "bye",
+                                // WHO refused. A phone that asked for one machine and was
+                                // answered by another can then say so, and try that machine's
+                                // own path on the same address instead of calling it dead.
+                                "machine": crate::session::machine_id(),
                                 "message": "this link's token is not the one this bridge holds — \
                                             it was minted by a different bridge, or rotated since. \
                                             `mars pair` on the host prints a current link.",
@@ -4516,9 +5047,13 @@ pub fn preflight_bridge(session: Option<&str>) -> Vec<Check> {
         None => Check::fail("session", "none running", "start one with `mars`"),
     });
 
+    if reach_is_tailscale() {
+        out.extend(preflight_tailscale());
+        return out;
+    }
     match tool_version("ngrok", "version") {
         Some(v) => out.push(Check::ok("ngrok", v)),
-        None => out.push(Check::fail("ngrok", "not installed", "brew install ngrok")),
+        None => out.push(Check::fail("ngrok", "not installed", "brew install ngrok — or reach this machine through Tailscale: mars pair --via tailscale")),
     }
 
     // Read the condition instead of inferring it from a tunnel that never appears — and read it
@@ -4639,7 +5174,7 @@ pub fn verify_public(base: &str) -> Vec<Check> {
         .filter(|c| c.starts_with('2') || c.starts_with('3'));
     out.push(match reachable {
         Some(code) => Check::ok("reachable", format!("public URL answered {code}")),
-        None => Check::fail("reachable", "no answer over the tunnel", "check ngrok is still up"),
+        None => Check::fail("reachable", "no answer over the tunnel", if reach_is_tailscale() { "check `tailscale funnel status`" } else { "check ngrok is still up" }),
     });
 
     // The whole bridge is one long-lived WebSocket, so an HTTP 200 is not enough evidence.
