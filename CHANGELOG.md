@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.7.10
+
+A new session gets a name you can picture instead of a number.
 
 ### Changed
 
