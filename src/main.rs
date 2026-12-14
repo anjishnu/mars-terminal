@@ -4247,6 +4247,28 @@ fi
                 let (_, id_after, _) = session::identify(&new_path).expect("renamed session mute");
                 assert_eq!(id_after, id0, "instance id changed across a rename");
 
+                // A NEW session takes the old name while the renamed one runs — Mars calls the
+                // next session "0" once "0" is renamed. A link carrying the old instance reaches
+                // the renamed session, not the newcomer; with no instance, or one that is gone (a
+                // session started again), the name reaches whoever holds it now.
+                let bname3 = bname.clone();
+                let nserver = std::thread::spawn(move || session::server_main(&bname3, None));
+                let mut up = false;
+                for _ in 0..100 {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    if session::identify(&bpath).is_some() { up = true; break; }
+                }
+                assert!(up, "a new session under the old name did not come up");
+                let (p, to) = session::resolve_wanted(&bname, Some(id0.as_str())).expect("old instance not resolved");
+                assert_eq!(p, new_path, "a link for the renamed session reached the new session of its old name");
+                assert_eq!(to.as_deref(), Some(renamed.as_str()), "the phone was not told the new name");
+                let (p, to) = session::resolve_wanted(&bname, None).expect("name not resolved");
+                assert!(p == bpath && to.is_none(), "no instance: the name must reach the session holding it");
+                let (p, _) = session::resolve_wanted(&bname, Some("deadbeef-0")).expect("stale instance not resolved");
+                assert_eq!(p, bpath, "an instance that is gone must fall back to the name");
+                session::kill_main(&bname)?;
+                nserver.join().expect("second board-test server panicked")?;
+
                 // A dead id resolves to nothing, so a bridge can refuse instead of serving air.
                 assert!(session::socket_for_instance("deadbeef-0").is_none(),
                         "an unknown instance id must not resolve");
