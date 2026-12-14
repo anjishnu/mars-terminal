@@ -110,8 +110,8 @@ The CLI dispatcher and the test suite.
   `keyd` (the key broker); `llm-stats` (profile the LLM debug log);
   `--selfcheck`; `--server <name>` (internal — the daemon body, spawned by
   `session_main`, never called directly); `-s`/`--standalone` (no daemon).
-  A bare `mars [file]` is **sessions-by-default**: it computes the next free
-  auto-numbered session name and delegates to `session::session_main`, tmux-style.
+  A bare `mars [file]` is **sessions-by-default**: it computes a fresh three-word
+  session name (`probe-finds-ice`) and delegates to `session::session_main`, tmux-style.
   Unknown `-`/`--` flags exit 2 with help; bare arguments are filenames.
 - **Global flags parsed before dispatch**: `--llm-debug` (sets `MARS_LLM_DEBUG`, so
   the daemon inherits it) and `--memory <none|history|docs|full>` (sets

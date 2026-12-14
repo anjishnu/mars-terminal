@@ -6367,12 +6367,9 @@ impl App {
                 AgentEvent::SessionName { name } => {
                     self.bg_busy = false;
                     self.session_name_attempt.succeeded();
-                    // Rename only if still numeric (user/explicit names win).
-                    let numeric = self
-                        .session_name
-                        .as_ref()
-                        .map(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
-                        .unwrap_or(false);
+                    // Only while it still wears the name Mars gave it (user/explicit names win).
+                    let numeric =
+                        self.session_name.as_deref().is_some_and(crate::session::is_default_name);
                     if numeric {
                         // RECOMMEND, never apply. A session's socket is named after it, so an
                         // automatic rename silently relocated the endpoint that the Rover bridge,
@@ -7699,11 +7696,7 @@ impl App {
         if self.tuning.auto_name_secs == 0 || !self.session_name_attempt.ready(self.frame_tick) {
             return;
         }
-        let numeric = self
-            .session_name
-            .as_ref()
-            .map(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
-            .unwrap_or(false);
+        let numeric = self.session_name.as_deref().is_some_and(crate::session::is_default_name);
         if !numeric {
             self.session_name_attempt.settle(); // explicitly named already
             return;
