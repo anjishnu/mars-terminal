@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Sessions are named in three words.** A bare `mars` used to call its session `0`, then `1`, on
+  every machine alike. It now picks an explorer, what it is doing or which way it is going, and a
+  place: `probe-finds-ice`, `tug-into-orbit`. No two sessions on a machine share a first word (or,
+  while letters last, a first letter), so `mars attach probe` and `mars attach p` both work —
+  `attach` now takes any unique prefix. `mars new <name>` and existing numbered sessions are
+  unchanged, and a generated name still gets an AI-suggested name offered, as a number did.
+
 ## 0.7.9
 
 ngrok's refusals are shown whole, and the one that means "update ngrok" says so.

@@ -41,8 +41,9 @@ mars -s notes.md        # standalone mode: no session daemon, just edit
 mars help               # full CLI reference
 ```
 
-Sessions are the default, tmux-style: a bare `mars` gets an auto-numbered session
-that survives closing the window. Press any key to dismiss the startup banner.
+Sessions are the default, tmux-style: a bare `mars` gets a session that survives closing the
+window, named in three words like `probe-finds-ice` or `tug-into-orbit`. The first word is its
+handle: `mars attach probe`, or just `mars attach p`. Press any key to dismiss the startup banner.
 
 Inside the editor, four keys carry you everywhere:
 

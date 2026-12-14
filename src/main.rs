@@ -4459,12 +4459,67 @@ fi
         println!("[selfcheck] control mutual auth ........ PASS");
     }
 
-    // 27c. Auto session name is a lowest-free number; session AI-name applies
-    //      only while numeric (explicit names win).
-    assert!(
-        session::next_auto_name()?.parse::<u32>().is_ok(),
-        "auto session name should be numeric"
-    );
+    // 27c. Auto session name is three story words with a fresh first word; session AI-name
+    //      applies only while the name is still Mars's own (explicit names win).
+    {
+        let mut seq = 0u64;
+        let mut counter = || {
+            seq = seq.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            seq
+        };
+        let mut taken: Vec<String> = Vec::new();
+        for _ in 0..20 {
+            let n = session::story_name(&taken, &mut counter);
+            assert!(session::is_default_name(&n), "generated name is not recognised as one: {n}");
+            assert!(session::validate_session_name(&n).is_ok(), "generated name is invalid: {n}");
+            assert!(n.len() <= 23, "generated name too long for the socket path: {n}");
+            let head = n.split('-').next().unwrap_or_default();
+            assert!(
+                !taken.iter().any(|t| t.starts_with(&head[..1])),
+                "first letter repeated while letters were left: {n} after {taken:?}"
+            );
+            taken.push(n);
+        }
+        // The letters run out at twenty; the first word still does not repeat.
+        for _ in 0..30 {
+            let n = session::story_name(&taken, &mut counter);
+            let head = n.split('-').next().unwrap_or_default().to_string();
+            assert!(
+                !taken.iter().any(|t| t.split('-').next() == Some(head.as_str())),
+                "first word repeated while words were left: {n}"
+            );
+            taken.push(n);
+        }
+        let n = session::story_name(&taken, &mut counter); // fifty-first: handle may repeat
+        assert!(!taken.contains(&n), "a generated name collided with a live one: {n}");
+        for (name, default) in [
+            ("0", true), ("12", true), ("probe-finds-ice", true), ("tug-into-orbit", true),
+            ("mars-dev", false), ("probe-finds", false), ("probe-finds-ice-2", false),
+            ("ice-finds-probe", false), ("", false),
+        ] {
+            assert_eq!(session::is_default_name(name), default, "is_default_name({name:?})");
+        }
+        let live: Vec<String> =
+            ["probe-finds-ice", "pilot-over-mesa", "tug-into-orbit", "1", "10"].map(String::from).into();
+        for (asked, got) in [
+            ("tug", "tug-into-orbit"), ("t", "tug-into-orbit"), ("probe", "probe-finds-ice"),
+            ("pr", "probe-finds-ice"), ("p", "p"), ("1", "1"), ("pilot-over-mesa", "pilot-over-mesa"),
+            ("x", "x"),
+        ] {
+            assert_eq!(session::attach_target(asked, &live), got, "mars attach {asked}");
+        }
+    }
+    {
+        let mut app = App::new(None)?;
+        app.session_name = Some("probe-finds-ice".into()); // generated → still suggestible
+        app.agent_tx.send(agent::AgentEvent::SessionName { name: "mars-dev".into() })?;
+        app.tick();
+        assert_eq!(
+            app.session_name_suggestion.as_deref(),
+            Some("mars-dev"),
+            "a generated story name lost its AI name suggestion"
+        );
+    }
     {
         let mut app = App::new(None)?;
         app.session_name = Some("0".into()); // numeric → a generated name may be SUGGESTED

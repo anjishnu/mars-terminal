@@ -39,8 +39,9 @@ Remote/brokered sessions live in [`ssh-broker.md`]; Windows specifics in
   the spawned daemon; its attaching client hands over the current route.
 
 ## Sessions-by-default + launch (user rev, 2026-07)
-- `mars [file]` is now a SESSION by default (auto-numbered, next_auto_name = lowest free
-  int). No file → server/standalone opens a terminal pane (not scratch). `mars -s/
+- `mars [file]` is now a SESSION by default (auto-named, next_auto_name = three story words
+  explorer-move-place with a first word/letter no session uses; `is_default_name` = numeric or
+  story-shaped, gating AI name suggestions; `mars attach` takes a unique prefix). No file → server/standalone opens a terminal pane (not scratch). `mars -s/
   --standalone [file]` = old no-daemon path (also opens terminal if no file). Terminal
   open in the daemon is gated by env MARS_OPEN_TERMINAL (set by session_main when
   file.is_none()) so selfcheck's server_main(None) stays scratch.

@@ -787,14 +787,101 @@ pub(crate) fn query_broker_route(
     Err(anyhow!("no live parent session instance '{expected}'"))
 }
 
-/// Lowest free numeric session name (tmux-style: 0, 1, 2, …).
+// A bare `mars` names its session explorer · action-or-direction · place: `probe-finds-ice`,
+// `tug-into-orbit`. Every machine used to call its first session `0`, so two machines' sessions
+// were indistinguishable at a glance; three words you can picture are not. The first word is the
+// handle — no two sessions on a machine share it while the list lasts, so `mars attach probe`, or
+// `mars attach p`, finds one. Within each list no two words share their first two letters, so two
+// typed letters always settle a word. Screened out: space-mission and programme names, Mars place
+// names, developer-tool names, negative words, and "mars"/"rover".
+const STORY_WHO: &[&str] = &[
+    "probe", "lander", "scout", "drone", "pilot", "comet", "beacon", "glider", "skiff", "rambler",
+    "seeker", "nimbus", "tug", "mapper", "petrel", "plume", "egret", "herald", "tracer", "walker",
+    "hauler", "miner", "diver", "ferry", "orbiter", "shuttle", "capsule", "kestrel", "crawler",
+    "cutter", "sailor", "robin", "wind", "cloud", "wren", "owl", "finch", "spark", "jumper",
+    "vessel", "gull", "hopper", "barge", "echo", "tender", "ion", "meteor", "signal", "dove", "gyro",
+];
+const STORY_MOVE: &[&str] = &[
+    // what it does …
+    "finds", "climbs", "maps", "hears", "watches", "crosses", "reaches", "circles", "charts",
+    "follows", "greets", "tracks", "spots", "orbits", "rides", "scales", "drills", "lights",
+    "samples", "skims", "roams", "seeks", "digs", "lands", "surveys", "visits", "hails", "braves",
+    "outruns", "images", "logs", "jumps", "pings", "names",
+    // … or which way it is going
+    "over", "past", "under", "beyond", "across", "above", "along", "near", "around", "toward",
+    "through", "into", "onto", "amid", "atop", "within",
+];
+const STORY_WHERE: &[&str] = &[
+    "ice", "ridge", "dune", "dawn", "frost", "moon", "canyon", "crater", "aurora", "geyser",
+    "storm", "basin", "water", "spire", "vent", "mesa", "glacier", "horizon", "valley", "tundra",
+    "nebula", "haze", "summit", "pole", "chasm", "cliff", "gorge", "shore", "lake", "plain",
+    "outpost", "fjord", "north", "orbit", "oasis", "tide", "mist", "equator", "zenith", "bluff",
+    "inlet", "upland", "earth", "ravine", "trench", "alcove", "flume", "pass", "sky", "yardang",
+];
+
+/// The name a bare `mars` gives its session: three story words whose first word, and if possible
+/// whose first letter, no session on this machine already starts with.
 pub fn next_auto_name() -> Result<String> {
-    let taken: std::collections::HashSet<String> =
-        list_sessions()?.into_iter().map(|(n, _, _)| n).collect();
-    Ok((0..)
-        .map(|n| n.to_string())
-        .find(|n| !taken.contains(n))
-        .unwrap_or_else(|| "0".to_string()))
+    let taken: Vec<String> = list_sessions()?.into_iter().map(|(n, _, _)| n).collect();
+    Ok(story_name(&taken, random_u64))
+}
+
+/// Not a secret, just unpredictable: std seeds every `RandomState` from the OS, so no dependency.
+fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    h.finish()
+}
+
+pub(crate) fn story_name(taken: &[String], mut rand: impl FnMut() -> u64) -> String {
+    let mut pick = |xs: &[&'static str]| xs[(rand() % xs.len() as u64) as usize];
+    let heads: Vec<&str> = taken.iter().map(|n| n.split('-').next().unwrap_or("")).collect();
+    let fresh: Vec<&str> = STORY_WHO.iter().copied().filter(|w| !heads.contains(w)).collect();
+    let fresh_letter: Vec<&str> =
+        fresh.iter().copied().filter(|w| !heads.iter().any(|h| h.starts_with(&w[..1]))).collect();
+    let who = if !fresh_letter.is_empty() {
+        pick(&fresh_letter)
+    } else if !fresh.is_empty() {
+        pick(&fresh)
+    } else {
+        pick(STORY_WHO) // fifty sessions in: the handle repeats, the whole name still must not
+    };
+    for _ in 0..1000 {
+        let name = format!("{who}-{}-{}", pick(STORY_MOVE), pick(STORY_WHERE));
+        if !taken.contains(&name) {
+            return name;
+        }
+    }
+    // 2,500 endings for one handle, all taken: the old numbering still works.
+    (0..).map(|n| n.to_string()).find(|n| !taken.contains(n)).unwrap_or_else(|| "0".into())
+}
+
+/// Still wearing the name Mars gave it — a number from before story names, or three story words —
+/// so an AI-suggested name may be offered. A name the user chose is never second-guessed.
+pub fn is_default_name(name: &str) -> bool {
+    if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let mut w = name.split('-');
+    matches!(
+        (w.next(), w.next(), w.next(), w.next()),
+        (Some(a), Some(b), Some(c), None)
+            if STORY_WHO.contains(&a) && STORY_MOVE.contains(&b) && STORY_WHERE.contains(&c)
+    )
+}
+
+/// `mars attach <name>`: the session of that name, else the one live session whose name starts
+/// with it — the first word, or its first letters.
+pub(crate) fn attach_target(name: &str, live: &[String]) -> String {
+    if live.iter().any(|n| n == name) {
+        return name.to_string();
+    }
+    let mut hits = live.iter().filter(|n| n.starts_with(name));
+    match (hits.next(), hits.next()) {
+        (Some(only), None) => only.clone(),
+        _ => name.to_string(),
+    }
 }
 
 /// (name, alive, attached) for every session socket, oldest session first; stale sockets are
@@ -3461,14 +3548,14 @@ pub fn attach_link(raw: &str) -> Result<()> {
 }
 
 pub fn resume_main(name: Option<String>) -> Result<()> {
-    if let Some(n) = name {
-        return client_main(&n);
-    }
     let alive: Vec<String> = list_sessions()?
         .into_iter()
         .filter(|(_, a, _)| *a)
         .map(|(n, _, _)| n)
         .collect();
+    if let Some(n) = name {
+        return client_main(&attach_target(&n, &alive));
+    }
     match alive.len() {
         0 => Err(anyhow!("no running sessions — start one with: mars new <name>")),
         1 => client_main(&alive[0]),
@@ -3685,7 +3772,8 @@ pub fn list_main(prompt: bool) -> Result<()> {
         return Ok(());
     }
     println!(
-        "  #  {:<18} {:<6} {:<18} {:<8} {}",
+        // The session column fits a whole generated name (at most 23: `crawler-outruns-glacier`).
+        "  #  {:<23} {:<6} {:<18} {:<8} {}",
         "SESSION", "WHERE", "STATUS", "AS OF", "SUMMARY"
     );
     // Keep the columns tight so the summary gets real width. A summary that fits
@@ -3698,9 +3786,9 @@ pub fn list_main(prompt: bool) -> Result<()> {
             Some(t) => crate::worklog::ago(t),
         };
         let prefix = format!(
-            "  {:<2} {:<18} {:<6} {:<18} {:<8} ",
+            "  {:<2} {:<23} {:<6} {:<18} {:<8} ",
             i + 1,
-            clip(&e.name, 18),
+            clip(&e.name, 23),
             if e.remote { "remote" } else { "local" },
             clip(&e.status, 18),
             seen
