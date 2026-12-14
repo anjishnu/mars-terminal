@@ -674,18 +674,21 @@ pub(crate) fn server_behind(refusal: &str) -> Option<bool> {
 /// who needs it; the advice has to come from this side. `behind` is whether the daemon started
 /// before the binary on disk was installed (`None` when it could not be asked).
 pub(crate) fn mismatch_remedy(name: &str, behind: Option<bool>, exe: &str) -> String {
+    let one = format!("mars reboot {name}");
+    let w = one.chars().count().max("mars reboot".len()) + 3;
     match behind {
         Some(true) => format!(
             "'{name}' is still running the Mars it started with; the installed one is newer.\n  \
-             mars reboot {name}   restart it on the installed version (workspaces restored, agents resumed)\n  \
-             mars reboot          restart every session that is behind"
+             {one:<w$}restart it on the installed version (workspaces restored, agents resumed)\n  \
+             {:<w$}restart every session that is behind",
+            "mars reboot"
         ),
         Some(false) => format!(
             "this mars ({exe}) is older than the one running '{name}'.\n  \
              Run the newer copy instead — `which -a mars` lists every one on your PATH."
         ),
         None => format!(
-            "  mars reboot {name}   restart it on the installed version\n  \
+            "  {one:<w$}restart it on the installed version\n  \
              If this mars ({exe}) is the older one, run the newer copy instead: which -a mars"
         ),
     }
@@ -2806,8 +2809,12 @@ pub fn client_main(name: &str) -> Result<()> {
             };
             if let Some(f) = frame {
                 if write_frame(&mut writer, &f).is_err() {
-                    exit_msg = "connection lost".into();
-                    exit_error = true;
+                    // A daemon that refuses the attach says why and hangs up. A key pressed in
+                    // that instant finds the socket closed before the reader thread has passed
+                    // the reason on, and "connection lost" used to win over the reason.
+                    (exit_msg, exit_error) = done_rx
+                        .recv_timeout(Duration::from_millis(500))
+                        .unwrap_or_else(|_| ("connection lost".into(), true));
                     break;
                 }
             }
