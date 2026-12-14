@@ -9373,6 +9373,13 @@ fi
         let limited = r#"t=x lvl=eror msg="failed to reconnect session" err="authentication failed: Your account is limited to 1 simultaneous ngrok agent sessions.\n\nERR_NGROK_108\n""#;
         assert_eq!(ngrok_error_in(limited).and_then(|f| f.code), Some(108));
         assert!(ngrok_error_in(r#"t=x lvl=info msg="started tunnel" url=https://x.ngrok-free.app"#).is_none());
+        // ngrok quotes inside the value; reading stopped at the first quote and lost the versions.
+        let old = r#"t=x lvl=crit msg="command failed" err="authentication failed: Your ngrok-agent version \"3.3.1\" is too old. The minimum supported agent version for your account is \"3.20.0\". Please update to a newer version with `ngrok update`.\r\n\r\nERR_NGROK_121\r\n""#;
+        let f = ngrok_error_in(old).expect("an ERR_NGROK_121 line was not recognised");
+        assert_eq!(f.code, Some(121));
+        assert!(f.detail.contains(r#"version "3.3.1" is too old"#) && f.detail.contains(r#""3.20.0""#), "detail: {}", f.detail);
+        let said = f.explain();
+        assert!(said.contains("ngrok update") && said.contains("\"3.20.0\"") && !said.contains("Please update"), "121 reads: {said}");
         assert!(explain_ngrok_error(Some(107), "").contains("authtoken"));
         assert!(explain_ngrok_error(Some(334), "").contains("one domain"));
         assert!(explain_ngrok_error(Some(9999), "odd").contains("ERR_NGROK_9999") );
