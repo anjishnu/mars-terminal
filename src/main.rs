@@ -99,7 +99,10 @@ SESSIONS  (work survives closed windows and disconnects)
   mars rename <old> <new>        rename a running session
   mars reboot [name]             bring a session back on the binary on disk NOW —
                                  restores each workspace's directory and resumes the
-                                 coding agent that was in it
+                                 coding agent that was in it. With no name after an
+                                 install: every session still on the old binary
+  mars upgrade [--yes]           which sessions are behind the installed binary;
+                                 --yes restarts just those
   mars kill <name>               end + delete a session (autosaves first)
   mars killall                   the reset button: end every session (autosaved)
                                  and mars process, stop the Rover bridge, shut down
@@ -553,16 +556,6 @@ fn main() -> Result<()> {
         // workspaces rooted where they were and any coding agent resumed. Runs as its own process
         // precisely so neither the daemon (which is going away) nor the bridge (the phone's only
         // way back) has to survive its own restart.
-        // Bring THIS MACHINE onto the binary on disk.
-        //
-        // `reboot` is a session verb and stays one — silently redefining it to mean "restart
-        // everything" would surprise anyone with a script or muscle memory, and would restart
-        // sessions that do not need it. But staleness is a property of the HOST: one binary,
-        // every daemon. Making the remedy per-session is what let a daemon sit two weeks behind,
-        // silently dropping frames it was too old to understand, while every other process on the
-        // machine had already been upgraded.
-        //
-        // So: restart what is stale, leave what is current, and say which is which first.
         // `mars brief` — the queue, a brief, and the command that starts a worker.
         //
         // Read-only plus one scaffold. Nothing here assigns: assignment needs a live pane whose
@@ -980,45 +973,7 @@ fn main() -> Result<()> {
             // of act this codebase makes a person press for — "the agent proposes, a human
             // presses" is the invariant everything else rests on, and a host-wide restart that
             // happens because you typed a noun would be the one exception.
-            let go = args.any(|f| f == "--yes" || f == "-y");
-            let sessions = session::stale_sessions();
-            if sessions.is_empty() {
-                println!("no live sessions on this host.");
-                return Ok(());
-            }
-            let stale: Vec<&String> = sessions.iter().filter(|(_, s)| *s).map(|(n, _)| n).collect();
-            for (name, is_stale) in &sessions {
-                println!("  {name:<20} {}", if *is_stale { "older code" } else { "current" });
-            }
-            if stale.is_empty() {
-                println!("\nevery session is running the installed binary.");
-            } else if !go {
-                println!(
-                    "\n{} session(s) are behind. `mars upgrade --yes` restarts them.\n\
-                     Each restores its workspaces; agents resume their exact conversation where one\n\
-                     was recorded. Check what is running in them first.",
-                    stale.len()
-                );
-            } else {
-                println!(
-                    "\n{} session(s) to restart. Each restores its workspaces; agents resume their\n\
-                     exact conversation where one was recorded, and are named below if not.",
-                    stale.len()
-                );
-                for name in &stale {
-                    println!();
-                    // reboot_main prints the restore plan for this session before acting, which is
-                    // the part worth reading: it says which agents come back as themselves.
-                    if let Err(e) = session::reboot_main(Some((*name).clone())) {
-                        println!("  {name}: {e}");
-                    }
-                }
-            }
-            // The bridge is not ours to restart: it holds the tunnel, and killing it here would
-            // drop every phone to pick up code that an in-place exec can take without dropping
-            // anything. It upgrades itself from the phone, or on its own next start.
-            println!("\nthe bridge upgrades itself in place — tap `older code · update` on the phone.");
-            return Ok(());
+            return session::upgrade_main(args.any(|f| f == "--yes" || f == "-y"));
         }
         Some("reboot") => {
             return session::reboot_main(args.next());
@@ -3566,6 +3521,30 @@ fi
         );
         assert!(session::client_exit_is_error("version mismatch: old server"));
         assert!(!session::client_exit_is_error("detached: another client attached"));
+        // A refused attach says what to do, and which side is old decides what that is.
+        let fix = session::mismatch_remedy("afterburner", Some(true), "/new/mars");
+        assert!(fix.contains("mars reboot afterburner"), "behind daemon: no reboot advice: {fix}");
+        let fix = session::mismatch_remedy("afterburner", Some(false), "/old/mars");
+        assert!(
+            fix.contains("(/old/mars) is older") && !fix.contains("mars reboot"),
+            "older client told to reboot a current daemon: {fix}"
+        );
+        let refusal = |v: &str| {
+            format!("version mismatch: server session protocol {v}/session-2, client x — restart")
+        };
+        assert_eq!(session::server_behind(&refusal("0.0.1")), Some(true));
+        assert_eq!(session::server_behind(&refusal("999.0.0")), Some(false));
+        assert_eq!(session::server_behind(&refusal(env!("CARGO_PKG_VERSION"))), None);
+        assert_eq!(session::server_behind("connection lost"), None);
+        // A host-wide restart run from inside one of the sessions does that one last, so its own
+        // terminal closing cannot cut the loop short.
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        assert_eq!(
+            session::restart_order(v(&["a", "me", "z"]), Some("me")),
+            v(&["a", "z", "me"])
+        );
+        assert_eq!(session::restart_order(v(&["a", "z"]), Some("me")), v(&["a", "z"]));
+        assert_eq!(session::restart_order(v(&["me", "a"]), None), v(&["me", "a"]));
 
         // Takeover + reattach: c2 attaches → c1 is dropped, c2 gets a full
         // redraw that still contains the marker (state survived).

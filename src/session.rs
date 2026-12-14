@@ -596,6 +596,104 @@ pub fn stale_sessions() -> Vec<(String, bool)> {
     out
 }
 
+/// Bring THIS MACHINE onto the binary on disk: `mars upgrade [--yes]`, and a bare `mars reboot`
+/// whenever a session is behind.
+///
+/// `reboot` is a session verb and stays one, but staleness is a property of the HOST: one binary,
+/// every daemon. Making the remedy per-session is what let a daemon sit two weeks behind, silently
+/// dropping frames it was too old to understand, while every other process on the machine had
+/// already been upgraded. So: restart what is stale, leave what is current, and say which is which
+/// first.
+pub fn upgrade_main(go: bool) -> Result<()> {
+    let sessions = stale_sessions();
+    if sessions.is_empty() {
+        println!("no live sessions on this host.");
+        return Ok(());
+    }
+    let stale: Vec<String> = sessions.iter().filter(|(_, s)| *s).map(|(n, _)| n.clone()).collect();
+    for (name, is_stale) in &sessions {
+        println!("  {name:<20} {}", if *is_stale { "older code" } else { "current" });
+    }
+    if stale.is_empty() {
+        println!("\nevery session is running the installed binary.");
+    } else if !go {
+        println!(
+            "\n{} session(s) are behind. `mars upgrade --yes` (or a bare `mars reboot`) restarts them.\n\
+             Each restores its workspaces; agents resume their exact conversation where one\n\
+             was recorded. Check what is running in them first.",
+            stale.len()
+        );
+    } else {
+        println!(
+            "\n{} session(s) to restart. Each restores its workspaces; agents resume their\n\
+             exact conversation where one was recorded, and are named below if not.",
+            stale.len()
+        );
+        let inside = std::env::var("MARS_SESSION").ok();
+        for name in restart_order(stale, inside.as_deref()) {
+            println!();
+            // reboot_main prints the restore plan for this session before acting, which is the
+            // part worth reading: it says which agents come back as themselves.
+            if let Err(e) = reboot_main(Some(name.clone())) {
+                println!("  {name}: {e}");
+            }
+        }
+    }
+    // The bridge is not ours to restart: it holds the tunnel, and killing it here would drop every
+    // phone to pick up code that an in-place exec can take without dropping anything. It upgrades
+    // itself from the phone, or on its own next start.
+    println!("\nthe bridge upgrades itself in place — tap `older code · update` on the phone.");
+    Ok(())
+}
+
+/// The session this command runs inside restarts LAST. Restarting it closes this process's own
+/// terminal, and the loop with it — every session after it would be left behind, which is the
+/// state the command exists to end.
+pub(crate) fn restart_order(mut stale: Vec<String>, inside: Option<&str>) -> Vec<String> {
+    if let Some(i) = inside.and_then(|me| stale.iter().position(|n| n == me)) {
+        let mine = stale.remove(i);
+        stale.push(mine);
+    }
+    stale
+}
+
+/// From a refusal's own words, is the daemon's version older than this binary's? The refusal has
+/// named the daemon's version in the same shape since 0.7.0. `None` when it cannot be read, or
+/// when the numbers are equal (two builds of one version differ in something else).
+pub(crate) fn server_behind(refusal: &str) -> Option<bool> {
+    let theirs = refusal.split("server session protocol ").nth(1)?.split(['/', ',']).next()?;
+    let parse = |v: &str| {
+        v.split('.').map(|p| p.trim().parse::<u64>().ok()).collect::<Option<Vec<u64>>>()
+    };
+    let (theirs, ours) = (parse(theirs)?, parse(env!("CARGO_PKG_VERSION"))?);
+    (theirs != ours).then(|| theirs < ours)
+}
+
+/// What to do about an attach refused for a version mismatch. The refusal is worded by the DAEMON,
+/// which is the old code when this happens, so no fix to its wording would ever reach the person
+/// who needs it; the advice has to come from this side. `behind` is whether the daemon started
+/// before the binary on disk was installed (`None` when it could not be asked).
+pub(crate) fn mismatch_remedy(name: &str, behind: Option<bool>, exe: &str) -> String {
+    let one = format!("mars reboot {name}");
+    let w = one.chars().count().max("mars reboot".len()) + 3;
+    match behind {
+        Some(true) => format!(
+            "'{name}' is still running the Mars it started with; the installed one is newer.\n  \
+             {one:<w$}restart it on the installed version (workspaces restored, agents resumed)\n  \
+             {:<w$}restart every session that is behind",
+            "mars reboot"
+        ),
+        Some(false) => format!(
+            "this mars ({exe}) is older than the one running '{name}'.\n  \
+             Run the newer copy instead — `which -a mars` lists every one on your PATH."
+        ),
+        None => format!(
+            "  {one:<w$}restart it on the installed version\n  \
+             If this mars ({exe}) is the older one, run the newer copy instead: which -a mars"
+        ),
+    }
+}
+
 /// Ask one daemon its name and start time.
 fn probe_started(path: &std::path::Path) -> Option<(String, u64)> {
     let stream = crate::sys::control::connect(path).ok()?;
@@ -2711,8 +2809,12 @@ pub fn client_main(name: &str) -> Result<()> {
             };
             if let Some(f) = frame {
                 if write_frame(&mut writer, &f).is_err() {
-                    exit_msg = "connection lost".into();
-                    exit_error = true;
+                    // A daemon that refuses the attach says why and hangs up. A key pressed in
+                    // that instant finds the socket closed before the reader thread has passed
+                    // the reason on, and "connection lost" used to win over the reason.
+                    (exit_msg, exit_error) = done_rx
+                        .recv_timeout(Duration::from_millis(500))
+                        .unwrap_or_else(|_| ("connection lost".into(), true));
                     break;
                 }
             }
@@ -2731,6 +2833,18 @@ pub fn client_main(name: &str) -> Result<()> {
         crossterm::cursor::Show
     );
     if exit_error {
+        if exit_msg.starts_with("version mismatch:") {
+            let behind = server_behind(&exit_msg).or_else(|| {
+                socket_path(name)
+                    .ok()
+                    .and_then(|p| probe_started(&p))
+                    .map(|(_, started)| daemon_is_stale(started))
+            });
+            let exe = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "mars".into());
+            return Err(anyhow!("{exit_msg}\n{}", mismatch_remedy(name, behind, &exe)));
+        }
         return Err(anyhow!(exit_msg));
     }
     println!("[mars] {exit_msg}");
@@ -3301,6 +3415,11 @@ pub fn read_restore(name: &str) -> Vec<RestoredPane> {
 pub fn reboot_main(name_arg: Option<String>) -> Result<()> {
     let name = match name_arg {
         Some(n) => n,
+        // Typed bare right after an install, `reboot` was taken to mean whichever session had a
+        // client attached: it restarted that one, left every other session on the old code, and
+        // each of those went on refusing `mars attach` with a version mismatch. When anything is
+        // behind, bring all of it across — typing `reboot` is the press `upgrade --yes` asks for.
+        None if stale_sessions().iter().any(|(_, behind)| *behind) => return upgrade_main(true),
         None => attached_session()
             .ok_or_else(|| anyhow!("no attached session — name one: mars reboot <name>"))?,
     };
@@ -3800,17 +3919,26 @@ pub fn list_main(prompt: bool) -> Result<()> {
     // sits inline; a longer one goes on its own full-width indented lines rather
     // than wrapping into a thin ragged column jammed against the screen edge.
     let cols = crossterm::terminal::size().map(|(w, _)| w as usize).unwrap_or(100).max(48);
+    // A session started before the installed mars refuses to be attached by it. Listing it as a
+    // plain "detached" sent people to `mars attach`, which is the one thing that cannot work.
+    let behind: Vec<String> =
+        stale_sessions().into_iter().filter(|(_, b)| *b).map(|(n, _)| n).collect();
     for (i, e) in entries.iter().enumerate() {
         let seen = match e.as_of {
             None => "now".to_string(),
             Some(t) => crate::worklog::ago(t),
+        };
+        let status = if !e.remote && behind.contains(&e.name) {
+            format!("{} · behind", e.status)
+        } else {
+            e.status.clone()
         };
         let prefix = format!(
             "  {:<2} {:<23} {:<6} {:<18} {:<8} ",
             i + 1,
             clip(&e.name, 23),
             if e.remote { "remote" } else { "local" },
-            clip(&e.status, 18),
+            clip(&status, 18),
             seen
         );
         let indent = prefix.chars().count();
@@ -3830,6 +3958,12 @@ pub fn list_main(prompt: bool) -> Result<()> {
                 }
             }
         }
+    }
+    if !behind.is_empty() {
+        println!(
+            "\nbehind: started before the installed mars, so it cannot attach to them.\n\
+             `mars reboot` restarts just those (workspaces restored, agents resumed)."
+        );
     }
 
     // Interactive follow-up: an ordinal or (prefix of a) name attaches a local
