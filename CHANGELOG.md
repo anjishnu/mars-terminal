@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.11
+
+A Rover link reaches the session it was made for, even after that session is renamed.
+
+### Fixed
+
+- **A renamed session keeps its phone.** A Rover link names a session and carries its instance id.
+  The bridge looked the name up first, so after `0` was renamed and a new session took the name
+  `0`, a phone paired to the old one was shown the newcomer's board and its keys were sent there.
+  The bridge now looks for the instance first and tells the phone the session's new name; a link
+  whose instance has gone (the session was started again) still reaches the session by name.
+
 ## 0.7.10
 
 A new session gets a name you can picture instead of a number.
