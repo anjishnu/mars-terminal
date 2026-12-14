@@ -1953,7 +1953,7 @@ fn reprint_running(session: &str, reset: bool) -> Result<()> {
     // that will not work — but the tunnel link at least fails HONESTLY, with a network error,
     // rather than rendering a stub that looks like Rover is broken.
     let (qr_url, qr_note) = match (&tunnel_fault, &lan) {
-        (Some(_), Some(l)) => (l.clone(), "the LAN link — the tunnel is blocked from here"),
+        (Some(_), Some(l)) => (l.clone(), "the LAN link — the tunnel link does not reach this machine right now"),
         _ => (app_url.clone(), "the tunnel link — works from any network"),
     };
 
@@ -1975,8 +1975,10 @@ fn reprint_running(session: &str, reset: bool) -> Result<()> {
 
     // Ordered by what works from here. The one that cannot connect right now still gets printed,
     // because "this machine is reachable, just not from this network" is a fact worth having.
+    // A fault is not always the network: the commonest one now is another machine answering the
+    // address. The warning above names which; this line only must not contradict it.
     let tunnel_caveat = match &tunnel_fault {
-        Some(_) => "\x1b[38;5;208mblocked on this network right now\x1b[0m",
+        Some(_) => "\x1b[38;5;208mdoes not reach this machine right now · see above\x1b[0m",
         None => "\x1b[38;5;244many network, any device\x1b[0m",
     };
     let lan_caveat = "\x1b[38;5;244msame wifi only · never leaves your network\x1b[0m";
@@ -2175,6 +2177,14 @@ pub fn explain_ngrok_error(code: Option<u32>, detail: &str) -> String {
         Some(334) => "this account's domain is already online on another agent (ERR_NGROK_334). On the free \
                       plan an account has exactly one domain, so this account cannot give Rover one"
             .into(),
+        // ngrok raises the oldest agent a free account may run; an agent started before that keeps
+        // its session, so this shows up on the first restart after, not when the rule changed.
+        Some(121) => format!(
+            "this machine's ngrok is too old for this ngrok account (ERR_NGROK_121). Update it — \
+             `ngrok update`, or a fresh install from https://ngrok.com/download — then run mars pair \
+             again. ngrok said: {}",
+            detail.split(" Please update").next().unwrap_or(detail)
+        ),
         Some(c) => format!("ngrok refused the tunnel (ERR_NGROK_{c}): {detail}"),
         None => detail.to_string(),
     }
@@ -2182,26 +2192,28 @@ pub fn explain_ngrok_error(code: Option<u32>, detail: &str) -> String {
 
 /// Pure: an `ERR_NGROK_<n>` in one line of ngrok's logfmt output, with the human part of its
 /// `err="…"`. ngrok escapes newlines inside the value, and the code sits after them.
+///
+/// The value is read escape by escape, not cut at the first `"`: ngrok quotes inside it
+/// (`version \"3.3.1\" is too old`), and cutting there left a server showing only
+/// "Your ngrok-agent version \" — the one refusal whose fix is in the part that was dropped.
 pub fn ngrok_error_in(line: &str) -> Option<SpawnFail> {
     let at = line.find("ERR_NGROK_")?;
     let digits: String = line[at + 10..].chars().take_while(|c| c.is_ascii_digit()).collect();
     let code = digits.parse().ok()?;
-    let detail = line
-        .split_once("err=\"")
-        .map(|(_, v)| v)
-        .unwrap_or(line)
-        .split(['"'])
-        .next()
-        .unwrap_or("")
-        .split("\\r")
-        .next()
-        .unwrap_or("")
-        .split("\\n")
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    Some(SpawnFail { code: Some(code), detail })
+    let value = line.split_once("err=\"").map(|(_, v)| v).unwrap_or(line);
+    let mut detail = String::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' => match chars.next() {
+                Some('r' | 'n') | None => break,
+                Some(e) => detail.push(e),
+            },
+            _ => detail.push(c),
+        }
+    }
+    Some(SpawnFail { code: Some(code), detail: detail.trim().to_string() })
 }
 
 /// Start an ngrok agent of Mars's own for the bridge. Returns as soon as the agent reports a URL,
