@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.7.9
+
+ngrok's refusals are shown whole, and the one that means "update ngrok" says so.
+
+### Fixed
+
+- **ngrok's message, in full.** ngrok quotes inside its error (`version "3.3.1" is too old`), and
+  Mars cut the message at the first quote, so a server showed only "Your ngrok-agent version \".
+  The message is now read escape by escape.
+- **ERR_NGROK_121.** An ngrok agent older than ngrok accepts for the account is refused on its next
+  start. Mars now says so, with the fix: `ngrok update`, then `mars pair` again.
+- **"Blocked on this network" only when it is.** When a running bridge's link did not reach it, the
+  link was labelled "blocked on this network right now" whatever the cause. The usual cause is now
+  another machine answering a shared address, which the warning above names; the label says the
+  link does not reach this machine and points there.
+
 ## 0.7.8
 
 A conversation's history is read in turns, and each turn is kept once read.
