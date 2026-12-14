@@ -3186,20 +3186,7 @@ fn bridge_ws(stream: TcpStream, socket: &std::path::Path) -> Result<()> {
     // ── Phase 2: resolve the daemon for the REQUESTED session, then bridge ──────────────────
     let socket_buf: std::path::PathBuf = match &wanted {
         Some(name) => {
-            // Name-direct first; then the DIRECTORY resolver — a session renamed at the desk
-            // keeps its directory's birth name, which is exactly the name the phone paired
-            // under, so a stale `s` still finds the live session instead of a refusal.
-            let direct = session::socket_path(name).ok().filter(|p| session::identify(p).is_some());
-            // RENAMED IS NOT GONE. A link names the session it was made for, and Mars renames a
-            // session minutes after it starts. Follow the instance id to wherever it is now, and
-            // tell the client the new name so its next link is current.
-            let followed = session::socket_for_instance(wanted_instance.as_deref().unwrap_or(""));
-            let renamed_to = followed.as_ref().map(|(now, _)| now.clone()).filter(|now| now != name);
-            let resolved = direct
-                .or_else(|| session::socket_for_session_dir(name).map(|(_, p)| p))
-                .map(|p| (p, None))
-                .or_else(|| followed.map(|(_, p)| (p, renamed_to)));
-            match resolved {
+            match session::resolve_wanted(name, wanted_instance.as_deref()) {
                 Some((p, renamed)) => {
                     if let Some(now) = renamed {
                         let _ = ws.send(Message::Text(

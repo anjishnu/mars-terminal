@@ -670,6 +670,26 @@ pub fn socket_for_instance(instance_id: &str) -> Option<(String, PathBuf)> {
     None
 }
 
+/// The socket for the session a phone asked for: `(socket, its new name if it was renamed)`.
+///
+/// THE INSTANCE FIRST. A name is reused — Mars calls a new session "0" once the old "0" is renamed
+/// — and an instance id never is, so a link that carries one reaches the session it was made for:
+/// asking by name first handed a phone paired to the old "0" the new one's board, and its keys.
+/// Renamed is not gone either: the client is told the new name so its next link is current.
+/// Then the name, and then the directory's birth name (a session renamed at the desk keeps it,
+/// and it is the name the phone paired under). An instance id that no longer answers is a session
+/// started again, after a reboot or a crash, under the name it had: the name finds it.
+pub fn resolve_wanted(name: &str, instance: Option<&str>) -> Option<(PathBuf, Option<String>)> {
+    if let Some((now, p)) = socket_for_instance(instance.unwrap_or("")) {
+        return Some((p, (now != name).then_some(now)));
+    }
+    socket_path(name)
+        .ok()
+        .filter(|p| identify(p).is_some())
+        .or_else(|| socket_for_session_dir(name).map(|(_, p)| p))
+        .map(|p| (p, None))
+}
+
 /// Find the socket now serving this SESSION, whatever process is behind it.
 /// Returns `(current_name, socket_path)`.
 ///
