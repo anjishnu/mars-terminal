@@ -104,6 +104,21 @@ Rover is a PWA. Installing it means full-screen, no browser chrome, and your pai
 remembered. The fleet page offers a one-tap install where the browser allows it; on iOS use
 **Share → Add to Home Screen**, which is the only route Safari provides.
 
+### 4. Turn on alerts
+
+In Rover's menu, turn on **Alerts**, then **Send a test alert** and lock the phone. From then on
+your machine alerts the phone when an agent needs you, with Rover closed. On an iPhone, Rover has
+to be on the Home Screen first; Android works from Chrome too.
+
+- An agent's own question (a permission menu, a choice) alerts after a minute, once. An agent that
+  has only gone quiet alerts after ten. Both are rationed; the `push_*` settings in
+  `~/.config/mars/tuning.json` change that.
+- A phone with Rover on its screen is not alerted. Your other phones are.
+- The machine sends the alert itself, through Apple's or Google's push service, encrypted so that
+  they cannot read it. It does not use the tunnel, so an alert can arrive while the tunnel is down.
+- A machine that is asleep sends nothing. Sessions started by an older Mars cannot raise an alert
+  until `mars reboot`; Rover says how many there are.
+
 ---
 
 ## Linking Claude Code
@@ -705,6 +720,7 @@ mars reboot [name]             # restart onto the installed binary
 | Path | What |
 |---|---|
 | `~/.mars/serve.token` | the pairing token (`0600`) |
+| `~/.mars/push.json` | phones that want alerts: each one's push address and signing key (`0600`) |
 | `~/.mars/config.json` | `ngrok_domain`, `ngrok_config`, and other host config |
 | `~/.config/mars/ngrok.yml` | Rover's own ngrok account, written by `mars pair --own-ngrok` (`0600`) |
 | `~/.mars/manager/run.sh` | how the manager agent is invoked — yours to edit |

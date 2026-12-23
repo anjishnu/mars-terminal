@@ -82,6 +82,9 @@ pub struct Tuning {
     /// And per day. A ceiling being reached is a bug report about the classifier, not a
     /// valve doing its job — `mars manager health` says when it happens.
     pub push_max_per_day: u64,
+    /// How long an agent's own question may stand before it interrupts, and how many an hour.
+    pub push_ask_secs: u64,
+    pub push_ask_max_per_hour: u64,
     /// How often a bridge riding another ngrok agent checks that its endpoint is still there.
     pub rover_tunnel_heal_secs: u64,
     /// Claude Code path: `claude -p` calls one process may run at once.
@@ -229,6 +232,8 @@ impl Default for Tuning {
             push_enabled: true,
             push_max_per_hour: 1,
             push_max_per_day: 4,
+            push_ask_secs: 60,
+            push_ask_max_per_hour: 6,
             rover_tunnel_heal_secs: 30,
             claude_concurrency: 2,
             claude_calls_per_hour: 120,
@@ -386,6 +391,13 @@ fn default_knobs() -> Vec<(&'static str, Knob)> {
             "Whether a stalled pane may raise a notification at all. Everything else here tunes \
              WHEN; this answers WHETHER, and it is the knob to reach for before turning the \
              feature off by ignoring it."
+        )),
+        ("push_ask_secs", knob(json!(d.push_ask_secs),
+            "How long an agent's own question (a permission menu, a choice) stands before it \
+             alerts you. Short, because it is a question on the screen and not a guess from silence."
+        )),
+        ("push_ask_max_per_hour", knob(json!(d.push_ask_max_per_hour),
+            "Questions an hour that may alert each phone, counted apart from stalls."
         )),
         ("push_max_per_hour", knob(json!(d.push_max_per_hour),
             "Interrupts per hour across the whole machine. The per-pane cooldown rations one \
@@ -734,6 +746,8 @@ pub fn load() -> Tuning {
         t.push_stale_secs       = get_u64(&map, "push_stale_secs", t.push_stale_secs);
         t.push_cooldown_secs    = get_u64(&map, "push_cooldown_secs", t.push_cooldown_secs);
         t.push_max_per_hour     = get_u64(&map, "push_max_per_hour", t.push_max_per_hour);
+        t.push_ask_secs         = get_u64(&map, "push_ask_secs", t.push_ask_secs);
+        t.push_ask_max_per_hour = get_u64(&map, "push_ask_max_per_hour", t.push_ask_max_per_hour);
         t.push_max_per_day      = get_u64(&map, "push_max_per_day", t.push_max_per_day);
         t.push_enabled = map
             .get("push_enabled")

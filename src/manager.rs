@@ -3351,6 +3351,8 @@ pub struct PaneFacts {
     pub stall_secs: u64,
     /// What the pane is asking, if it is asking anything. Evidence, never invented.
     pub prompt: Option<String>,
+    /// A menu is on its screen: a question with choices, read off the pane rather than inferred.
+    pub asks: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3394,9 +3396,42 @@ pub fn over_ceiling(
     t: &crate::tuning::Tuning,
 ) -> bool {
     let within = |window: u64| {
-        last_sent.values().filter(|&&sent| ts.saturating_sub(sent) < window).count() as u64
+        last_sent.iter()
+            .filter(|(k, &sent)| !k.starts_with(ASK) && ts.saturating_sub(sent) < window)
+            .count() as u64
     };
     within(3600) >= t.push_max_per_hour || within(86_400) >= t.push_max_per_day
+}
+
+/// Marks a question's key apart from a stall's. The two are rationed separately.
+const ASK: &str = "ask|";
+
+/// An agent with a menu on its screen — *"Do you want to make this edit?"* — is not a guess about
+/// silence, and the ration that suits guesses (ten minutes, one an hour) would drop most of them.
+///
+/// The same question is told once. While it stands unanswered the pane prints nothing, so a pane
+/// silent since before the last notice is still asking what that notice said.
+fn asking(panes: &[PaneFacts], last_sent: &std::collections::HashMap<String, u64>, ts: u64, t: &crate::tuning::Tuning) -> Option<Notification> {
+    let recent = last_sent.iter().filter(|(k, &s)| k.starts_with(ASK) && ts.saturating_sub(s) < 3600).count() as u64;
+    if recent >= t.push_ask_max_per_hour {
+        return None;
+    }
+    panes.iter()
+        .filter(|p| p.asks && is_agent(p.cmd.as_deref()))
+        .filter(|p| p.stall_secs >= t.push_ask_secs && p.stall_secs <= t.push_stale_secs)
+        .filter(|p| {
+            let told = last_sent.get(&format!("{ASK}{}:{}", p.session, p.pane));
+            told.is_none_or(|&at| p.stall_secs < ts.saturating_sub(at))
+        })
+        .max_by_key(|p| p.stall_secs)
+        .map(|p| Notification {
+            key: format!("{ASK}{}:{}", p.session, p.pane),
+            session: p.session.clone(),
+            pane: p.pane.clone(),
+            title: format!("{} needs an answer in {}", p.cmd.as_deref().unwrap_or("your agent"), p.pane),
+            body: p.prompt.clone().unwrap_or_default(),
+            stakes: None,
+        })
 }
 
 /// N1 — *your agent is waiting on you*.
@@ -3421,6 +3456,9 @@ pub fn push_candidate(
     // Gate 4 — you are not already looking.
     if watched {
         return None;
+    }
+    if let Some(n) = asking(panes, last_sent, ts, t) {
+        return Some(n);
     }
     // Gate 7 — THE PERSON, not the pane. Every gate below rations one workspace, and three
     // stalled workspaces each pass their own: the cooldown is keyed per pane, so a second

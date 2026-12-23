@@ -960,6 +960,7 @@ dependencies = [
  "portable-pty",
  "qrcodegen",
  "ratatui",
+ "ring",
  "ropey",
  "serde",
  "serde_json",

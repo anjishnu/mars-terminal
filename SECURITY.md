@@ -163,6 +163,11 @@ Mars stores no provider API keys of its own; the key broker reads them from your
 keychain and other processes talk to it over a same-user Unix socket. The pairing token lives in
 `~/.mars/serve.token` with user-only permissions, re-asserted on every write.
 
+Alerts to a closed phone go from this machine to Apple's or Google's push service, encrypted to the
+phone (RFC 8291). `~/.mars/push.json` (user-only) holds each phone's push address and a signing key
+that phone made; someone who took it could put notices on that phone and nothing else. The machine
+posts only to known push services, and `mars serve --reset` deletes the file.
+
 ## Building and installing
 
 Install with `--locked`. `cargo install` re-resolves dependencies and ignores the lockfile unless

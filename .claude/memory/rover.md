@@ -291,3 +291,7 @@ Rover is the semantics-first mobile client (see `design_ideas/rover-brand.md`,
   On 40 real transcripts 46% of `user` records were not typed by a person, and `api-request-blob`
   (a `message`-bearing bookkeeping record before every reply) was 43% of all rows. Headless
   `sdk` prompts start with an HTML comment tag (35 of 35), which is where the row's name comes from.
+- **Alerts (`push.rs`) watch sessions with the one-shot `ClientFrame::Board`, never `Subscribe`.** A
+  subscriber counts as a phone looking (`presence.json`), which would silence the alert it is there
+  to raise. Testing them: Chrome started by Playwright cannot subscribe unless its default flags are
+  dropped (`ignoreDefaultArgs: true`), and a new profile takes 5 to 35 s to register with Google.

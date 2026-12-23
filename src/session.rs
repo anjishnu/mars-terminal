@@ -73,6 +73,9 @@ pub enum ClientFrame {
     Resize { cols: u16, rows: u16 },
     /// One-shot query: reply with `Status`, then close (used by `mars ls`).
     Status,
+    /// One-shot query: reply with one `Board`, then close. For the alert watch, which must read a
+    /// session without counting as somebody looking at it — `Subscribe` marks a phone present.
+    Board,
     /// Terminate the session daemon (used by `mars kill <name>`).
     Kill,
     /// Rename the session (used by `mars rename <old> <new>`).
@@ -641,6 +644,33 @@ pub fn identify(path: &std::path::Path) -> Option<(String, String, bool)> {
     }
 }
 
+/// Every session socket on this machine, with the session's name.
+#[cfg(feature = "web")]
+pub fn live_sockets() -> Vec<(String, PathBuf)> {
+    let Some(rd) = socket_dir().ok().and_then(|d| std::fs::read_dir(d).ok()) else { return Vec::new() };
+    rd.flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "sock"))
+        .filter_map(|p| Some((p.file_stem()?.to_str()?.to_string(), p)))
+        .collect()
+}
+
+/// A session's board, read once without subscribing. `None` from a session that is gone, or was
+/// started by a Mars that does not know the question.
+#[cfg(feature = "web")]
+pub fn board_once(path: &std::path::Path) -> Option<String> {
+    let stream = crate::sys::control::connect(path).ok()?;
+    stream.set_read_timeout(Some(Duration::from_millis(2500))).ok()?;
+    let mut w = stream.try_clone().ok()?;
+    write_frame(&mut w, &ClientFrame::Board).ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(stream).read_line(&mut line).ok()?;
+    match serde_json::from_str::<ServerFrame>(line.trim()).ok()? {
+        ServerFrame::Board { json } => Some(json),
+        _ => None,
+    }
+}
+
 /// Find the live session with this instance id, wherever it has been renamed to.
 /// Returns `(current_name, socket_path)`.
 pub fn socket_for_instance(instance_id: &str) -> Option<(String, PathBuf)> {
@@ -1077,6 +1107,7 @@ enum SrvEvent {
     /// A read-only mobile subscriber joined: start pushing board/briefing frames
     /// to this stream. Does NOT touch client ownership (non-takeover glance).
     Subscribe { stream: crate::sys::control::Stream },
+    Board { stream: crate::sys::control::Stream },
     /// A subscriber wrote raw input to a pane (the phone answering a prompt).
     PaneInput { pane: usize, data: String },
     /// A subscriber wants to watch (or stop watching) a pane's screen, at their size.
@@ -1823,6 +1854,9 @@ pub fn server_main(name: &str, file: Option<String>) -> Result<()> {
             Ok(SrvEvent::Rename(to)) => {
                 app.rename_session_to = Some(to);
             }
+            Ok(SrvEvent::Board { mut stream }) => {
+                let _ = write_frame(&mut stream, &ServerFrame::Board { json: app.mobile_board_json() });
+            }
             Ok(SrvEvent::Subscribe { stream }) => {
                 subscribers.push(stream);
                 // Greet the new subscriber immediately with a full snapshot.
@@ -2339,6 +2373,13 @@ fn client_connection(
                     // go stale behind a rename.
                     name: String::new(),
                 });
+            }
+            return;
+        }
+        Ok(ClientFrame::Board) => {
+            if let Ok(w) = stream.try_clone() {
+                let _ = w.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = tx.send(SrvEvent::Board { stream: w });
             }
             return;
         }
