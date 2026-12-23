@@ -2749,8 +2749,8 @@ fn fingerprint_material(s: &SessionSnap) -> String {
         .iter()
         .map(|p| {
             format!(
-                "{}|{}|{}|{}|{}",
-                p.pane_id, p.name, p.verdict, p.kind,
+                "{}|{}|{}|{}|{}|{}",
+                p.pane_id, p.name, p.title, p.verdict, p.kind,
                 p.blocked_prompt.as_deref().unwrap_or("")
             )
         })
@@ -2774,6 +2774,10 @@ fn fingerprint_material(s: &SessionSnap) -> String {
 /// has had, and a test that cannot reach them is a test of something else.
 pub fn detail_fingerprint_for_test(board_json: &str) -> String {
     parse_board(board_json).map(|s| fingerprint_detail(&s)).unwrap_or_default()
+}
+
+pub fn material_fingerprint_for_test(board_json: &str) -> String {
+    parse_board(board_json).map(|s| fingerprint_material(&s)).unwrap_or_default()
 }
 
 fn fingerprint_detail(s: &SessionSnap) -> String {

@@ -11197,6 +11197,11 @@ fi
                 "ageSecs": 60,
             }],
         }).to_string();
+        // The title can land after the question it belongs to, and must not wait out the text limit.
+        let titled = |t: &str| crate::manager::material_fingerprint_for_test(&serde_json::json!({
+            "rows": [{ "paneId": "0", "name": "terminal 1", "why": "Push it?", "facts": { "title": t } }]
+        }).to_string());
+        assert_ne!(titled(""), titled("Refunds"), "a title that arrived later was never written down");
         let c = crate::manager::detail_fingerprint_for_test(&moved);
         assert_ne!(a, c, "a pane that changed what it is doing MUST hash differently");
         println!("[selfcheck] board: a pane that actually moved is news ... PASS");
