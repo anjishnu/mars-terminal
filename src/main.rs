@@ -6063,6 +6063,8 @@ fi
         assert!(broker::INSTALL_SH.starts_with("#!/bin/sh"), "install.sh lost its shebang");
         assert!(broker::INSTALL_SH.contains("sh.rustup.rs") && broker::INSTALL_SH.contains("mars-terminal"),
             "embedded install.sh missing its core steps");
+        assert!(broker::INSTALL_SH.contains("releases/latest/download") && broker::INSTALL_SH.contains("SHA256SUMS"),
+            "embedded install.sh no longer checks a ready-made build before compiling");
         assert!(broker::INSTALL_SH.contains("MINGW"), "embedded install.sh lost the Windows guard");
         assert!(
             !ssh::installer_payload().contains('\r'),

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A ready-made Mars.** `curl -fsSL https://mars-terminal.com/install.sh | sh` downloads the build
+  for your Mac or Linux machine in seconds and checks it. Before, everyone compiled Mars first.
+  `mars ssh` uses the same installer on a remote machine. It compiles only where there is no build.
+
 ## 0.7.11
 
 A Rover link reaches the session it was made for, even after that session is renamed.

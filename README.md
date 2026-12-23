@@ -13,7 +13,19 @@ tmux/zellij-style persistent sessions. One tool, one set of keys.
 ╚═╝     ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝
 ```
 
-## Build & install
+## Install
+
+macOS and Linux:
+
+```bash
+curl -fsSL https://mars-terminal.com/install.sh | sh
+```
+
+This downloads a ready-made `mars` from the latest release and checks its checksum. On a machine
+with no ready-made build it compiles Mars instead. To compile it yourself from crates.io:
+`cargo install mars-terminal --features web --locked`.
+
+## Build from source
 
 Linux/macOS:
 
@@ -261,7 +273,8 @@ independently. The attached remote session receives the current tunnel route dur
 its attach handshake, so detach and reattach preserve both the workspace and broker
 access.
 
-**Installing mars on a fresh host.** Mars needs a modern Rust toolchain (≥ 1.85) — a
+**Installing mars on a fresh host.** The [installer](#install) needs only `curl` or `wget`, and
+`mars ssh` runs it for you when Mars is missing. Compiling needs a modern Rust toolchain (≥ 1.85) — a
 distro-packaged `cargo` (e.g. Ubuntu's 1.75) is too old and fails with a cryptic
 `edition2024` error. Don't `apt install cargo`; install rustup (the official way,
 from [rust-lang.org/tools/install](https://www.rust-lang.org/tools/install)), then
@@ -270,12 +283,12 @@ install mars from crates.io:
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # Rust toolchain
 . "$HOME/.cargo/env"
-cargo install mars-terminal                                       # the `mars` binary
+cargo install mars-terminal --features web --locked              # the `mars` binary
 ```
 
-(`install.sh` in this repo automates exactly those steps, including detecting a
-too-old distro cargo. `mars ssh` stages this script and runs it when Mars is missing,
-or when a Windows-home handoff needs a newer protocol.) Your API key never lands on
+(`install.sh` falls back to exactly those steps, including detecting a
+too-old distro cargo. `mars ssh` also runs it when a Windows-home handoff needs a newer
+protocol.) Your API key never lands on
 the box — it's served from home over the tunnel.
 
 The remote never makes the LLM call itself — it proxies the request home through the

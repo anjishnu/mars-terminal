@@ -1,11 +1,13 @@
 #!/bin/sh
-# Mars installer — consistent rust + cargo + mars install on any Linux distro
-# (and macOS). Run directly (`sh install.sh`); `mars ssh` also drops this file at
-# ~/.mars/install.sh on hosts it connects to.
+# Mars installer for macOS and any Linux distro:
+#   curl -fsSL https://mars-terminal.com/install.sh | sh
+# `mars ssh` also drops this file at ~/.mars/install.sh on hosts it connects to.
 #
-# It automates the official steps (rust-lang.org/tools/install + crates.io):
+# It downloads the ready-made `mars` for this machine from the latest GitHub release and checks it
+# against that release's checksums. Where there is none, or it does not run, it compiles Mars:
 #   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-#   cargo install mars-terminal --locked
+#   cargo install mars-terminal --features web --locked
+# Either way the build has Rover's bridge in it, which `mars pair` needs.
 #
 # Design points:
 #   - This shell installer is Unix-only. Native Windows is supported, but uses
@@ -17,9 +19,11 @@
 #   - `--locked` builds with the crate's shipped lockfile — the same dependency
 #     versions on every machine (the "consistent build" guarantee).
 set -eu
+ORIGINAL_PATH=$PATH
 
 MSRV_MINOR=85                 # Mars needs Rust >= 1.85
 CRATE=mars-terminal           # crates.io package name (the binary is `mars`)
+RELEASE=https://github.com/anjishnu/mars-terminal/releases/latest/download
 
 say() { printf '\033[1m[mars-install]\033[0m %s\n' "$1"; }
 die() { printf '\033[1;31m[mars-install]\033[0m %s\n' "$1" >&2; exit 1; }
@@ -38,7 +42,7 @@ case "$OS" in
   *) say "unrecognized OS '$OS' — proceeding as unix; expect the unexpected." ;;
 esac
 
-# ── 1. Prerequisites: a fetcher and a C linker ───────────────────────────────
+# ── 1. A fetcher ─────────────────────────────────────────────────────────────
 # Package-manager detection, used only to print EXACT fix commands (never sudo here).
 pkg_hint() { # $1 = what to install per manager: "<apt> | <dnf> | <pacman> | <zypper> | <apk>"
   if   command -v apt-get >/dev/null 2>&1; then echo "sudo apt-get update && sudo apt-get install -y $1"
@@ -52,13 +56,56 @@ pkg_hint() { # $1 = what to install per manager: "<apt> | <dnf> | <pacman> | <zy
 }
 
 FETCH=""
-if command -v curl >/dev/null 2>&1; then FETCH="curl --proto '=https' --tlsv1.2 -sSf"
+if command -v curl >/dev/null 2>&1; then FETCH="curl --proto '=https' --tlsv1.2 -sSfL"
 elif command -v wget >/dev/null 2>&1; then FETCH="wget -qO-"
 else
-  die "need curl or wget to fetch rustup. Fix:
+  die "need curl or wget to download Mars. Fix:
     $(pkg_hint curl curl curl curl)"
 fi
 
+# ── 2. The ready-made binary ─────────────────────────────────────────────────
+target() {
+  arch=$(uname -m)
+  # A shell running under Rosetta says x86_64 on Apple Silicon.
+  [ "$OS" = Darwin ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && arch=arm64
+  case "$OS/$arch" in
+    Darwin/arm64)               echo aarch64-apple-darwin ;;
+    Darwin/x86_64)              echo x86_64-apple-darwin ;;
+    Linux/x86_64)               echo x86_64-unknown-linux-musl ;;
+    Linux/aarch64|Linux/arm64)  echo aarch64-unknown-linux-musl ;;
+    *) return 1 ;;
+  esac
+}
+
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+}
+
+# Any failure returns 1 and leaves an installed Mars as it was.
+prebuilt() {
+  t=$(target) || return 1
+  file=mars-$t.tar.gz
+  tmp=$(mktemp -d) || return 1
+  trap 'rm -rf "$tmp"' EXIT
+  say "downloading Mars for $t…"
+  eval "$FETCH $RELEASE/SHA256SUMS" > "$tmp/sums" 2>/dev/null \
+    && eval "$FETCH $RELEASE/$file" > "$tmp/$file" 2>/dev/null || return 1
+  want=$(awk -v f="$file" '$2 == f { print $1 }' "$tmp/sums")
+  if [ -z "$want" ] || [ "$(sha256 "$tmp/$file")" != "$want" ]; then
+    say "the download does not match its checksum — not using it."
+    return 1
+  fi
+  tar -xzf "$tmp/$file" -C "$tmp" && "$tmp/mars" --version >/dev/null 2>&1 || return 1
+  # Over the copy cargo installed, if there is one: a second `mars` on PATH would hide the first.
+  dir="$HOME/.local/bin"
+  [ -x "$HOME/.cargo/bin/mars" ] && dir="$HOME/.cargo/bin"
+  # Moved into place, never written over: a running session still has the old file open.
+  mkdir -p "$dir" && cp "$tmp/mars" "$dir/.mars-new" && mv -f "$dir/.mars-new" "$dir/mars" || return 1
+}
+
+# ── 3. Or compile it ─────────────────────────────────────────────────────────
+from_source() {
+dir="$HOME/.cargo/bin"
 if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1 \
    && ! command -v clang >/dev/null 2>&1; then
   # Without a linker, cargo fails MID-BUILD with a cryptic error — stop now, clearly.
@@ -67,7 +114,7 @@ if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1 \
   then re-run this script."
 fi
 
-# ── 2. Rust toolchain (rustup; never the distro cargo) ──────────────────────
+# ── Rust toolchain (rustup; never the distro cargo) ──────────────────────
 cargo_ok() {
   command -v cargo >/dev/null 2>&1 || return 1
   v=$(cargo --version 2>/dev/null | awk '{print $2}') || return 1
@@ -95,20 +142,33 @@ else
   cargo_ok || die "Rust is still older than 1.$MSRV_MINOR — try: rustup update stable"
 fi
 
-# ── 3. Mars ──────────────────────────────────────────────────────────────────
-say "installing $CRATE from crates.io (compiles once; a minute or two)…"
-cargo install "$CRATE" --locked --force \
+# ── Mars ──────────────────────────────────────────────────────────────────
+say "installing $CRATE from crates.io (compiles once; a few minutes)…"
+cargo install "$CRATE" --features web --locked --force \
   || die "cargo install failed — the full compiler output is above."
+}
 
-BIN="$(command -v mars || true)"
-[ -n "$BIN" ] || die "installed, but 'mars' isn't on PATH — add:  export PATH=\"\$HOME/.cargo/bin:\$PATH\""
+prebuilt || { say "no ready-made Mars to use here — compiling it instead."; from_source; }
+
+# ── 4. PATH ──────────────────────────────────────────────────────────────────
+BIN="$dir/mars"
+[ -x "$BIN" ] || die "installed, but $BIN is missing."
 say "done → $BIN"
-mars version 2>/dev/null | tail -1 || true
-case ":$PATH:" in
-  *":$HOME/.cargo/bin:"*) : ;;
-  *) say "add this to your shell rc so future shells find mars:
-    export PATH=\"\$HOME/.cargo/bin:\$PATH\"" ;;
+"$BIN" version 2>/dev/null | tail -1 || true
+case ":$ORIGINAL_PATH:" in
+  *":$dir:"*) : ;;
+  *)
+    case "${SHELL:-}" in
+      */zsh)  rc="${ZDOTDIR:-$HOME}/.zshrc" ;;
+      */bash) rc="$HOME/.bashrc" ;;
+      *)      rc="$HOME/.profile" ;;
+    esac
+    line="export PATH=\"$dir:\$PATH\""
+    grep -qsF "$line" "$rc" || printf '\n# Mars\n%s\n' "$line" >> "$rc"
+    say "added $dir to PATH in $rc. New terminals find mars; in this one, run:
+    $line" ;;
 esac
+export PATH="$dir:$PATH"
 
 # Model setup: the editor works out of the box; summaries, briefings and Ask need a model.
 # Choose the integration now — Claude Code (your subscription) or Groq (a free key). Piped
@@ -121,4 +181,11 @@ elif [ -t 1 ] && [ -r /dev/tty ] && [ -z "${MARS_NO_SETUP:-}" ]; then
   mars setup < /dev/tty || say "setup did not finish — run it any time:  mars setup"
 else
   say "one more step: choose how Mars reaches a model (Claude Code or Groq):  mars setup"
+fi
+
+say "start:             mars"
+if command -v ngrok >/dev/null 2>&1; then
+  say "link your phone:   mars pair"
+else
+  say "link your phone:   mars pair   (first install ngrok, free: https://ngrok.com/download)"
 fi
