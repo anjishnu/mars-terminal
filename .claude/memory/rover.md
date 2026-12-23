@@ -14,13 +14,11 @@ Rover is the semantics-first mobile client (see `design_ideas/rover-brand.md`,
   sessions run the pre-reinstall binary and don't speak the new frames.
 
 ## Field-test learnings (2026-07)
-- **LLM features split by process**: `ask`/`summarize`/mission-briefing run in the **bridge**
-  (`mars serve`, reads its own env) — the phone's briefing embeds the board in the question so
-  the keyless-context bridge can still summarize. **Auto-naming + the daemon's own model
-  briefing run in the SESSION daemon** (`maybe_auto_name`, `shift_brief`), which reads the key
-  from ITS env. If the session started without a key, they silently fall back to
-  `deterministic_narrative()` (filler) and skip naming. Fix without restart: **`mars keyd`**
-  (broker; `from_env` detects the socket and proxies). No broker was running in testing.
+- **No automatic model calls.** What a pane is doing comes from `facts.rs` (the agent's transcript,
+  the shell hooks in `src/shell/`, else the screen), read once by `App::maybe_read_facts`; every view
+  reads `App.facts`. Models run only for ask/translate/Explain (and the opt-in manager). Claude's
+  `~/.claude/sessions/<pid>.json` carries `procStart` (UTC `ps lstart`), which is what proves the
+  file belongs to the pane when the folder differs. `summary` on a row is `facts.now` for old clients.
 - **Dive input is compose-then-send**, not live keystrokes (laggy over a network + IME fights
   it). KeyBar reduced to esc/C-c/enter. Nav in the dive is a breadcrumb + bottom back button,
   NOT swipe (swipe-back was too twitchy).
@@ -229,19 +227,13 @@ Rover is the semantics-first mobile client (see `design_ideas/rover-brand.md`,
 - **`mobile_board_json()` has TWO readers, and only one of them used to count.** The phone is
   intermittent and serves exactly ONE session per connection; the manager snapshot tick
   (`session.rs`, gated only on `manager_snapshot_secs > 0`, default 60s) reads EVERY session on
-  the host for as long as the daemon lives. All three enrichment paths — `maybe_sample_foreground`
-  (board `cmd`), `maybe_rover_map` (board `summary`), `maybe_rover_brief` — hung off
+  the host for as long as the daemon lives. The enrichment paths hung off
   `App::rover_active`, i.e. `!subscribers.is_empty()` on one daemon. So on a machine with N
   sessions, N−1 boards were permanently bare and the manager wrote its briefings from them: a
   `claude` waiting at a prompt and a wedged build rendered as the same row (`stalled · no output
   for Nh`, `cmd=None`). Fixed 2026-08 by splitting **readership** (`App::board_has_reader` —
   gates free enrichment, host-wide) from **attention** (`rover_active` — gates model spend,
-  per-session). Cadence follows the reader via `App::enrich_secs(watched_secs)`: the phone's
-  interval while glancing, `manager_snapshot_secs` otherwise.
-- **`maybe_rover_map`'s "PASS 1 (free, always)" was not always.** Three separate early returns —
-  no phone, `bg_busy`/`agent_pending`, and a broker whose tunnel was down — skipped the free
-  deterministic pass along with the paid one. A host that cannot reach a model is exactly the
-  host that most needs its tier-0 line. PASS 1 now runs ahead of every model gate.
+  per-session).
 - **Driving a pane from a bare `App` in the selfcheck needs `tick()`.** `write_to_pane` →
   `Terminal::send_bytes` queues into `startup_input` behind the shell's prompt probe and only
   flushes when the terminal is pumped, so a test that writes a command and then polls without

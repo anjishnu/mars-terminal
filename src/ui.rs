@@ -1140,76 +1140,36 @@ fn render_shift_report(frame: &mut Frame, app: &App, inner: Rect) {
     }
     lines.push(Line::from(""));
 
-    // The briefing prose. The model emits four blocks — greeting, summary, action
-    // items, sign-off — and the first three fill a FIXED vessel above the manifest
-    // (the sign-off is held for below it, the peak-end beat). Three moves make the
-    // fill feel deliberate rather than jittery:
-    //   · while the call is in flight, a mission-control word flashes in the slot
-    //     the greeting will take — so the prose never visibly swaps a backup stub;
-    //   · the model text is revealed at a steady rate behind a cursor (a typewriter),
-    //     not in the ragged bursts the network delivers;
-    //   · the prose region is padded to a reserved height, so it is a shaped vessel
-    //     the text fills top-down and nothing below it shifts as more arrives.
-    let type_ms = app.tuning.mission_briefing_type_ms.max(1) as u128;
+    // The briefing prose, padded to a reserved height so the frame keeps its shape. A sign-off
+    // (a fourth paragraph) is held for below the manifest.
     let prose_rows = (app.tuning.mission_briefing_prose_rows as usize)
         .min((inner.height as usize).saturating_sub(6))
         .max(2);
-    let loading = animate && rep.narrative_streaming && !rep.narrative_from_model;
-    let target_len = rep.narrative.chars().count();
-    // How many chars of the model text have been revealed: everything, unless we're
-    // animating an in-flight model stream, in which case it advances on the clock.
-    let show_n = if !animate || !rep.narrative_from_model {
-        target_len
-    } else {
-        rep.stream_started_at
-            .map(|s| (s.elapsed().as_millis() / type_ms) as usize)
-            .unwrap_or(0)
-            .min(target_len)
-    };
-    let typing = animate && rep.narrative_from_model && (show_n < target_len || rep.narrative_streaming);
-    let shown: String = rep.narrative.chars().take(show_n).collect();
-
     let mut prose: Vec<Line> = Vec::new();
-    let mut signoff: Option<String> = None;
-    if loading {
-        let idx = (rep.shown_at.elapsed().as_millis() / crate::briefing::LOADING_FLASH_MS) as usize
-            % crate::briefing::BRIEF_LOADING.len();
-        // Anchored at the block's left edge — where the greeting's first letter
-        // will land — so the swap to real text has no lateral jump.
-        prose.push(Line::from(Span::styled(
-            format!("{block_pad}{}…", crate::briefing::BRIEF_LOADING[idx]),
-            Style::default().fg(accent).add_modifier(Modifier::ITALIC),
-        )));
-    } else {
-        let cursor = if typing { "▏" } else { "" };
-        let full = format!("{shown}{cursor}");
-        let paras: Vec<&str> = full.split("\n\n").map(str::trim).filter(|p| !p.is_empty()).collect();
-        let npar = paras.len();
-        let has_signoff = npar >= 4;
-        let above = if has_signoff { &paras[..npar - 1] } else { &paras[..] };
-        signoff = has_signoff.then(|| paras[npar - 1].to_string());
-        let above_n = above.len();
-        for (pi, para) in above.iter().enumerate() {
-            let style = if pi == 0 {
-                Style::default().fg(accent).add_modifier(Modifier::BOLD) // greeting
-            } else if above_n >= 3 && pi == above_n - 1 {
-                Style::default().fg(bright).add_modifier(Modifier::BOLD) // action items
-            } else {
-                white // the summary
-            };
-            // Every prose line is anchored at the block's left edge and left ragged
-            // — no word is ever moved to justify it, so nothing shifts as the
-            // typewriter advances.
-            for l in wrap(para, bw) {
-                prose.push(Line::from(Span::styled(format!("{block_pad}{l}"), style)));
-            }
-            prose.push(Line::from(""));
+    let paras: Vec<&str> = rep.narrative.split("\n\n").map(str::trim).filter(|p| !p.is_empty()).collect();
+    let npar = paras.len();
+    let has_signoff = npar >= 4;
+    let above = if has_signoff { &paras[..npar - 1] } else { &paras[..] };
+    let signoff = has_signoff.then(|| paras[npar - 1].to_string());
+    let above_n = above.len();
+    for (pi, para) in above.iter().enumerate() {
+        let style = if pi == 0 {
+            Style::default().fg(accent).add_modifier(Modifier::BOLD) // greeting
+        } else if above_n >= 3 && pi == above_n - 1 {
+            Style::default().fg(bright).add_modifier(Modifier::BOLD) // action items
+        } else {
+            white // the summary
+        };
+        // Left ragged: no word is moved to justify a line.
+        for l in wrap(para, bw) {
+            prose.push(Line::from(Span::styled(format!("{block_pad}{l}"), style)));
         }
-        // A quiet return still feels intentional: one dim radar line under the prose.
-        if rep.rows.is_empty() {
-            prose.push(center1("·   ·   ◜   ·   ·".to_string(), dim));
-            prose.push(Line::from(""));
-        }
+        prose.push(Line::from(""));
+    }
+    // A quiet return still feels intentional: one dim radar line under the prose.
+    if rep.rows.is_empty() {
+        prose.push(center1("·   ·   ◜   ·   ·".to_string(), dim));
+        prose.push(Line::from(""));
     }
     // Pad the prose to its reserved height so the vessel is a fixed shape (only when
     // animating; instant mode packs tight). Overflow just grows the vessel.

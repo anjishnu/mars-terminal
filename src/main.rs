@@ -19,6 +19,7 @@ mod buffer;
 mod conv;
 mod timeline;
 mod config;
+mod facts;
 mod fleet;
 mod health;
 mod layout;
@@ -42,6 +43,7 @@ mod tab;
 mod terminal;
 mod persona;
 mod prompts;
+mod redact;
 mod tiers;
 mod themes;
 // Syntax highlighting is optional; without the `syntax` feature an inert stub takes
@@ -1334,7 +1336,6 @@ fn ask_cli(question: String) -> Result<()> {
     );
     loop {
         match rx.recv_timeout(std::time::Duration::from_secs(60))? {
-            agent::AgentEvent::NameFailed { .. } => {}
             agent::AgentEvent::Answer { text, directive } => {
                 println!("{}", text);
                 match directive {
@@ -1355,14 +1356,7 @@ fn ask_cli(question: String) -> Result<()> {
             | agent::AgentEvent::SessionName { .. }
             | agent::AgentEvent::WatchSummary { .. }
             | agent::AgentEvent::SurfaceSummary { .. }
-            | agent::AgentEvent::Mission { .. }
             | agent::AgentEvent::BgDone
-            | agent::AgentEvent::ShiftDelta { .. }
-            | agent::AgentEvent::ShiftDone
-            | agent::AgentEvent::Goals { .. }
-            | agent::AgentEvent::RoverSummary { .. }
-            | agent::AgentEvent::RoverSummaryFailed { .. }
-            | agent::AgentEvent::RoverBrief { .. }
             | agent::AgentEvent::ShellTranslation { .. } => return Ok(()),
             agent::AgentEvent::Error(e) => anyhow::bail!("agent error: {}", e),
         }
@@ -4060,7 +4054,7 @@ fi
                 "subscription must not clear the attached-client flag"
             );
 
-            // Verdict mapping for a live, non-idle state: launch a shell command
+            // Verdict mapping for a live, non-idle state: launch a command that takes a moment
             // via the unified composer and confirm the pane surfaces on the board
             // as verdict "running" — a `Verdict::Running → "running"` round trip
             // over the wire. (A nonzero exit maps to "failed", but only after the
@@ -4069,7 +4063,7 @@ fi
             // asserted here.)
             owner.key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL))?; // open bar
             owner.key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE))?;    // shell composer
-            owner.text("echo boardrun")?;
+            owner.text("echo boardrun; sleep 3")?;
             owner.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))?;        // run it
             let mut saw_running = false;
             let mut last_board = serde_json::Value::Null;
@@ -4712,28 +4706,6 @@ fi
         // Everything except an outright bug is worth trying the next candidate for.
         assert!(Failure::Unreachable.recoverable() && Failure::Exhausted.recoverable());
         assert!(!Failure::Fatal.recoverable(), "a malformed request must not churn the ring");
-
-        // Backoff: a failure costs a delay, never the feature. The old one-shot flag was set
-        // BEFORE the call, so one blip retired naming for the life of the daemon.
-        let poll = 50u64;
-        let mut a = app::Attempt::default();
-        assert!(a.ready(0), "a fresh attempt should be ready");
-        a.dispatch(0, poll);
-        assert!(!a.ready(1), "an in-flight attempt must not be dispatched again");
-        a.failed(0, poll);
-        assert!(!a.done, "one failure must not retire the task");
-        assert!(!a.ready(10) && a.ready(60 * 1000 / poll), "first retry should wait ~60s");
-        // Three backoff slots => three scheduled retries; the FOURTH loss goes dormant.
-        let mut b = app::Attempt::default();
-        for i in 0..3 {
-            b.failed(0, poll);
-            assert!(!b.done, "retired after only {} failures", i + 1);
-        }
-        b.failed(0, poll);
-        assert!(b.done, "should go dormant once the backoff schedule is exhausted");
-        let mut ok = app::Attempt::default();
-        ok.succeeded();
-        assert!(ok.done && !ok.ready(u64::MAX), "a success must settle the task");
     }
     println!("[selfcheck] llm failure taxonomy ...... PASS");
 
@@ -4781,7 +4753,7 @@ fi
         let pane = |pane_id: &str, name: &str, verdict: &str, why: &str, age: u64| PaneRow {
             id: pane_id.into(), pane_id: pane_id.into(), wid: pane_id.into(), name: name.into(),
             verdict: verdict.into(), kind: "terminal".into(), why: why.into(),
-            age_secs: age, blocked_prompt: (verdict == "blocked").then(|| why.to_string()), focused: false, chat: None, cmd: None,
+            age_secs: age, blocked_prompt: (verdict == "blocked").then(|| why.to_string()), focused: false, chat: None, cmd: None, title: name.into(),
         };
         let snap = |panes: Vec<PaneRow>| vec![SessionSnap {
             name: "0".into(), health: "up 3h · load 2.1".into(), panes,
@@ -5075,7 +5047,7 @@ fi
                 panes: vec![PaneRow {
                     id: "1".into(), pane_id: "1".into(), wid: "1".into(), name: "terminal 1".into(),
                     verdict: "idle".into(), kind: "terminal".into(), why: String::new(),
-                    age_secs: age, blocked_prompt: None, focused: false, chat: None, cmd: None,
+                    age_secs: age, blocked_prompt: None, focused: false, chat: None, cmd: None, title: "build".into(),
                 }],
             }];
             let summary_at = |age: u64, ts: u64| -> String {
@@ -5212,7 +5184,7 @@ fi
             "mid-tier translate must escalate to groq high"
         );
         assert_eq!(
-            tiers::model_above("openai", "auto_name").as_deref(),
+            tiers::model_above("openai", "summarize").as_deref(),
             Some("gpt-4o"),
             "escalation must walk past a tier repointed to the same model"
         );
@@ -5238,7 +5210,7 @@ fi
             "Bedrock should rotate to a consumer key when throttled");
         assert_eq!(tiers::model_for("bedrock", "ask", "x"),
             "us.anthropic.claude-opus-4-20250514-v1:0", "Bedrock ask must route to the high tier");
-        assert_eq!(tiers::model_for("bedrock", "auto_name", "x"),
+        assert_eq!(tiers::model_for("bedrock", "summarize", "x"),
             "us.anthropic.claude-3-5-haiku-20241022-v1:0", "Bedrock naming must route to low");
         // Azure has no tier table: model_for falls through to the deployment.
         assert_eq!(tiers::model_for("azure", "ask", "my-deployment"), "my-deployment",
@@ -5283,7 +5255,7 @@ fi
     //      recency/cwd-weighted memory ranking (memory builds only).
     #[cfg(feature = "memory")]
     {
-        use retrieval::redact;
+        use redact::redact;
         // Credential prefixes are scrubbed; short lookalikes and prose survive.
         let r = redact("export ANTHROPIC_API_KEY=sk-ant-api03-abcdefghij0123456789XYZ");
         assert!(r.contains("[REDACTED]") && !r.contains("sk-ant"), "provider key survived: {r}");
@@ -5415,9 +5387,6 @@ fi
             ("watch_system", prompts::WATCH_SYSTEM, vec!["{hint}"]),
             ("watch_hint_exit", prompts::WATCH_HINT_EXIT, vec!["{code}"]),
             ("watch_hint_quiet", prompts::WATCH_HINT_QUIET, vec!["{secs}"]),
-            ("mission_system", prompts::MISSION_SYSTEM, vec![]),
-            ("auto_name_system", prompts::AUTO_NAME_SYSTEM, vec![]),
-            ("name_session_system", prompts::NAME_SESSION_SYSTEM, vec![]),
             #[cfg(feature = "memory")]
             ("docs_context_preamble", prompts::DOCS_CONTEXT_PREAMBLE, vec!["{body}"]),
             ("cursor_insert", prompts::CURSOR_INSERT, vec!["{file}", "{line}", "{lang}"]),
@@ -5425,21 +5394,12 @@ fi
             ("explain_failure", prompts::EXPLAIN_FAILURE, vec![]),
             ("persona_preamble", prompts::PERSONA_PREAMBLE, vec![]),
             ("persona_default", prompts::PERSONA_DEFAULT, vec![]),
-            ("shift_brief", prompts::SHIFT_BRIEF, vec!["{away}", "{mission}", "{prev}", "{evidence}"]),
-            ("capture_goals", prompts::CAPTURE_GOALS, vec!["{evidence}"]),
-            ("rover_summary", prompts::ROVER_SUMMARY, vec![]),
-            ("rover_brief", prompts::ROVER_BRIEF, vec!["{mission}", "{prev}", "{greeting}", "{summaries}"]),
         ] {
             assert!(!p.trim().is_empty(), "prompt template {name}.md is empty");
             for h in holders {
                 assert!(p.contains(h), "prompt template {name}.md lost placeholder {h}");
             }
         }
-        // The naming task tags must match the ring's keys, or tier routing
-        // silently skips them (the bug this refactor caught).
-        assert_eq!(tiers::model_for("groq", "auto_name", "x"), "qwen/qwen3.8-27b");
-        assert_eq!(tiers::model_for("groq", "name_session", "x"), "qwen/qwen3.8-27b");
-        assert_eq!(tiers::model_for("groq", "mission", "x"), "qwen/qwen3.8-27b");
         // EVERY call-site tag routes: agent::TASKS ⊆ the default tier map, so a
         // tag rename can't silently fall through to the provider default model
         // again (the "shell"/"translate" bug, fixed 0.4).
@@ -5492,9 +5452,7 @@ fi
         let t_user = t[1]["content"].as_str().unwrap();
         assert!(t_user.contains("ENV: shell=") && t_user.contains("os="),
             "translator lost the ENV context line");
-        let n = agent::format_task_messages(prompts::AUTO_NAME_SYSTEM, "scr");
-        let m = agent::format_task_messages(prompts::MISSION_SYSTEM, "snapshots");
-        for (name, ms) in [("translate", &t), ("naming", &n), ("mission", &m)] {
+        for (name, ms) in [("translate", &t)] {
             assert!(
                 ms.iter().all(|msg| {
                     let s = msg["content"].as_str().unwrap_or("");
@@ -5611,9 +5569,10 @@ fi
             let stream = b"\x1b]7;file://host/home/me/proj\x07\x1b]633;E;python train.py\x1b\\\x1b]133;C\x07out\r\n\x1b]133;D;137\x07";
             let evs = Scanner::new().feed(stream);
             assert_eq!(evs.len(), 2, "expected Start+End: {evs:?}");
-            assert_eq!(evs[0], CmdEvent::Start);
+            assert_eq!(evs[0], CmdEvent::Start { command: Some("python train.py".into()) });
             match &evs[1] {
-                CmdEvent::End { command, cwd, exit } => {
+                CmdEvent::End { command, cwd, exit, line } => {
+                    assert_eq!(line, "out", "last line lost");
                     assert_eq!(command.as_deref(), Some("python train.py"), "command text lost");
                     assert_eq!(cwd.as_deref(), Some("/home/me/proj"), "cwd lost");
                     assert_eq!(*exit, Some(137), "exit code lost");
@@ -5718,16 +5677,6 @@ fi
         let wordy = session::session_summary("s_wordy");
         assert!(wordy.starts_with("done: shipped the reranker · "),
             "a rambling verdict must be trimmed to its first clause: {wordy}");
-        // (8) "…summarizing…": while a fresh capture is in flight (marker recent) and
-        //     nothing fresh exists yet, the column says so; once it expires, the floor
-        //     takes over — the placeholder never lingers.
-        worklog::record(&mk("s_prog", "done: user exited terminal", false, now - 8 * 86_400));
-        worklog::mark_summarizing("s_prog", now - 5);
-        assert_eq!(session::session_summary("s_prog"), "…summarizing…",
-            "a fresh in-flight summary should show the placeholder");
-        worklog::mark_summarizing("s_prog", now - 9_999); // long past the TTL
-        assert_ne!(session::session_summary("s_prog"), "…summarizing…",
-            "an expired summarizing marker must give way to the floor");
         // Overflowing summaries wrap into a block under the column: greedy
         // word-wrap, overlong words hard-split, empty input → no lines.
         assert_eq!(
@@ -5819,7 +5768,7 @@ fi
         assert!(retrieval::fewshot_for("x").is_empty());
         assert!(retrieval::docs_context_for("x").is_none());
         assert!(retrieval::command_memory_path().is_none());
-        assert!(retrieval::denylist_path().is_none());
+        assert!(redact::denylist_path().is_none());
         assert!(retrieval::load_command_records().is_empty());
         retrieval::remember_command("a", "b");
         std::env::remove_var("MARS_MEMORY");
@@ -7243,8 +7192,6 @@ fi
         // Any key resumes: swallowed, report gone, workspace intact.
         app.handle_key(k(KeyCode::Char('x')))?;
         assert!(app.shift_report.is_none(), "key did not dismiss the report");
-        // The streamed briefing: first ShiftDelta replaces the template, the rest
-        // append; ShiftDone stops the stream; an empty stream keeps a briefing.
         app.shift_report = Some(briefing::ShiftReport {
             away_secs: 1, mission: None,
             rows: vec![
@@ -7259,23 +7206,10 @@ fi
                     cwd: None, exit: None, error_excerpt: None, settling: false,
                 },
             ],
-            suggestion: None, narrative: "2 failed.".into(),
-            narrative_streaming: true, narrative_from_model: false, facts: String::new(),
-            stream_started_at: None, shown_at: std::time::Instant::now(),
+            suggestion: None,
+            narrative: "Welcome back, captain.\n\nThe trainer OOM'd at epoch 3.\n\nRerun with a smaller batch.\n\nWe'll get it, captain.".into(),
+            facts: String::new(), shown_at: std::time::Instant::now(),
         });
-        // A four-block briefing (greeting / summary / action items / sign-off),
-        // blank-line separated, streams in and replaces the template. The good-news
-        // ★ and the sign-off (below the manifest) render.
-        app.agent_tx.send(agent::AgentEvent::ShiftDelta { text: "Welcome back, captain.\n\n".into() })?;
-        app.agent_tx.send(agent::AgentEvent::ShiftDelta { text: "The trainer OOM'd at epoch 3.\n\n".into() })?;
-        app.agent_tx.send(agent::AgentEvent::ShiftDelta { text: "Rerun with a smaller batch.\n\n".into() })?;
-        app.agent_tx.send(agent::AgentEvent::ShiftDelta { text: "We'll get it, captain.".into() })?;
-        app.agent_tx.send(agent::AgentEvent::ShiftDone)?;
-        app.tick();
-        let rep = app.shift_report.as_ref().unwrap();
-        assert!(rep.narrative.starts_with("Welcome back, captain.") && rep.narrative.contains("We'll get it"),
-            "deltas did not replace+append the four-block briefing");
-        assert!(!rep.narrative_streaming, "ShiftDone did not stop the stream");
         // Renders: the prose blocks, the failure "why" line, and the sign-off
         // below the manifest (after the row glyphs).
         let mut term = Terminal::new(TestBackend::new(100, 30))?;
@@ -7291,59 +7225,6 @@ fi
         // gets the good-news ★.
         assert!(t.contains("▎"), "manifest severity stripe missing");
         assert!(t.contains("★"), "good-news ★ on the long success missing");
-        app.shift_report = None;
-        // Fail-KEEP: the enrichment call finishing with NO model output (error /
-        // timeout / no key reachable from a detached daemon) must KEEP the
-        // deterministic briefing and render it. The mission board (clock, manifest,
-        // greeting) IS the briefing; dismissing it was the "flashes then vanishes"
-        // bug that hid the briefing on every reattach a daemon couldn't reach a model.
-        app.shift_report = Some(briefing::ShiftReport {
-            away_secs: 60, mission: None, rows: vec![], suggestion: None,
-            narrative: "Welcome back — all quiet.".into(),
-            narrative_streaming: true, narrative_from_model: false, facts: String::new(),
-            stream_started_at: None, shown_at: std::time::Instant::now(),
-        });
-        app.agent_tx.send(agent::AgentEvent::ShiftDone)?; // no delta preceded it → failed call
-        app.tick();
-        let rep = app.shift_report.as_ref()
-            .expect("a failed enrichment call must KEEP the deterministic briefing");
-        assert!(!rep.narrative_streaming, "ShiftDone must settle the stream even when the call failed");
-        let mut term = Terminal::new(TestBackend::new(100, 30))?;
-        term.draw(|f| ui::render(f, &mut app))?;
-        let t = screen_text(&term);
-        assert!(t.to_lowercase().contains("welcome back") || t.contains("all quiet"),
-            "the deterministic briefing must render after a failed enrichment call");
-        app.shift_report = None;
-        // Boot polish (animate=1): while the call is in flight a mission-control word
-        // flashes in place of the deterministic backup line, so the prose never
-        // visibly swaps a stub; and the model text types in behind a cursor rather
-        // than appearing whole. Both are gated on the animate knob.
-        app.tuning.mission_briefing_animate = 1;
-        app.shift_report = Some(briefing::ShiftReport {
-            away_secs: 5, mission: None, rows: vec![], suggestion: None,
-            narrative: "2 failed.".into(), // the deterministic backup — must NOT be shown
-            narrative_streaming: true, narrative_from_model: false, facts: String::new(),
-            stream_started_at: None, shown_at: std::time::Instant::now(),
-        });
-        let mut term = Terminal::new(TestBackend::new(100, 30))?;
-        term.draw(|f| ui::render(f, &mut app))?;
-        let t = screen_text(&term);
-        assert!(briefing::BRIEF_LOADING.iter().any(|w| t.contains(w)),
-            "loading state should flash a mission-control word");
-        assert!(!t.contains("2 failed"), "the backup line must not show under the loading flash");
-        // Typewriter: with the stream just begun, the tail of a long briefing has not
-        // been revealed yet (it types in on the clock), though the chrome is already up.
-        if let Some(rep) = app.shift_report.as_mut() {
-            rep.narrative_from_model = true;
-            rep.narrative = "Welcome back, captain. This long briefing types itself in gradually behind a cursor, not all at once.".into();
-            rep.stream_started_at = Some(std::time::Instant::now());
-        }
-        let mut term = Terminal::new(TestBackend::new(100, 30))?;
-        term.draw(|f| ui::render(f, &mut app))?;
-        let t = screen_text(&term);
-        assert!(t.contains("MISSION BRIEFING"), "chrome should be up during the typewriter");
-        assert!(!t.contains("not all at once"), "typewriter must not reveal the tail instantly");
-        app.tuning.mission_briefing_animate = 0;
         app.shift_report = None;
         // Iteration mode: knob=2 greets on EVERY return, even a quiet one —
         // the overlay is present with zero rows and a "welcome back" line.
@@ -7402,30 +7283,14 @@ fi
         println!("[selfcheck] mission briefing (save-state) PASS");
     }
 
-    // 43b. Goals captured at detach: parse, round-trip, tier route, and feed the
-    //      return briefing. The capture LLM call itself is gated on a key (never
-    //      fires in the hermetic suite), so we test the deterministic seams.
+    // 43b. Goals noted at detach: round-trip, and scoped to their session.
     {
-        // Parse tolerates list markers and caps at three.
-        let g = agent::parse_goals("1. get the auth test green\n- finish numpy upgrade\n* land OOM fix\nextra");
-        assert_eq!(g, vec!["get the auth test green", "finish numpy upgrade", "land OOM fix"],
-            "goal parse/markers/cap wrong: {g:?}");
-        assert!(agent::parse_goals("\n\n").is_empty(), "blank capture → no goals");
         // Round-trip, session-scoped.
         let gwl = std::env::temp_dir().join(format!("mars-goals-{}", std::process::id()));
         std::env::set_var("MARS_WORKLOG", &gwl);
         worklog::save_goals("demo", &["ship the overlay".into(), "fix the OOM".into()], 42);
         assert_eq!(worklog::load_goals("demo"), vec!["ship the overlay", "fix the OOM"], "goals round-trip");
         assert!(worklog::load_goals("other").is_empty(), "goals leaked across sessions");
-        // Routes at the cheap tier; the tag is pinned in TASKS (checked in 29h).
-        assert_eq!(tiers::model_for("groq", "capture_goals", "x"), "qwen/qwen3.8-27b",
-            "capture_goals must route to low");
-        // The Goals event persists what the model returned.
-        let mut app = App::new(None)?;
-        app.agent_tx.send(agent::AgentEvent::Goals { goals: vec!["debug the daemon".into()] })?;
-        app.tick();
-        assert_eq!(worklog::load_goals(&app.session_label()), vec!["debug the daemon"],
-            "Goals event did not persist");
         std::env::set_var("MARS_WORKLOG", &worklog_default);
         let _ = std::fs::remove_file(&gwl);
         let _ = std::fs::remove_file(gwl.with_file_name("goals.json"));
@@ -8795,7 +8660,7 @@ fi
                 panes: vec![manager::PaneRow {
                     id: "0".into(), pane_id: "0".into(), wid: "0".into(), name: "terminal 1".into(),
                     verdict: "running".into(), kind: "terminal".into(), why: String::new(),
-                    age_secs: 5, blocked_prompt: None, focused: false, chat: None, cmd: None,
+                    age_secs: 5, blocked_prompt: None, focused: false, chat: None, cmd: None, title: "build".into(),
                 }],
             }];
             manager::emit(&repo, "testbox", &board, 1_000_500, 2700, &serde_json::Value::Null)?;
@@ -8881,7 +8746,7 @@ fi
                 id: "7".into(), pane_id: "7".into(), wid: "7".into(), name: "build".into(),
                 verdict: "stalled".into(), kind: "terminal".into(),
                 why: "cargo build · silent 12m".into(),
-                age_secs: 900, blocked_prompt: None, focused: false, chat: None, cmd: None,
+                age_secs: 900, blocked_prompt: None, focused: false, chat: None, cmd: None, title: "build".into(),
             };
             let snap = manager::SessionSnap {
                 name: "stall".into(), health: String::new(), panes: vec![stalled],
@@ -10371,6 +10236,147 @@ fi
         println!("[selfcheck] manager: hidden tab is invisible to rotation, bar and board ... PASS");
     }
 
+    // Rows from records. Each case is a situation today's rows called "quiet".
+    {
+        use facts::{Conversation, State};
+        let rec = |v: serde_json::Value| v;
+        let person = |t: &str| rec(serde_json::json!({"type":"user","timestamp":"2026-12-23T08:00:00Z","origin":{"kind":"human"},"message":{"content":t}}));
+        let says = |t: &str, stop: &str| rec(serde_json::json!({"type":"assistant","timestamp":"2026-12-23T08:05:00Z","message":{"content":[{"type":"text","text":t}],"stop_reason":stop}}));
+        let does = |n: &str, i: serde_json::Value| rec(serde_json::json!({"type":"assistant","timestamp":"2026-12-23T08:04:00Z","message":{"content":[{"type":"tool_use","id":"t","name":n,"input":i}],"stop_reason":"tool_use"}}));
+        let talk = |recs: &[serde_json::Value]| {
+            let mut c = Conversation::at("c", "/nonexistent".into());
+            c.feed(&serde_json::json!({"type":"ai-title","aiTitle":"Fix the refund test"}));
+            c.feed(&person("make the refund test pass"));
+            recs.iter().for_each(|r| c.feed(r));
+            c
+        };
+        let bash = does("Bash", serde_json::json!({"command":"npm test","description":"Run the refund tests"}));
+        let f = talk(&[bash.clone()]).facts(Some("busy"), None);
+        assert_eq!((f.title.as_str(), f.ask.as_str(), f.now.as_str(), f.state),
+            ("Fix the refund test", "make the refund test pass", "Run the refund tests", Some(State::Working)));
+        let f = talk(&[bash.clone()]).facts(Some("busy"), Some("Do you want to proceed?"));
+        assert_eq!((f.state, f.now.as_str()), (Some(State::Waiting), "Do you want to proceed?"), "a menu outranks the last action");
+        let f = talk(&[says("It passes in 0.7.11 now.\n\nShould I push it, or open a **pull request** first?", "end_turn")]).facts(Some("idle"), None);
+        assert_eq!((f.state, f.now.as_str()), (Some(State::Waiting), "Should I push it, or open a pull request first?"));
+        let f = talk(&[says("Fixed the error in refund.ts. The 3 that failed are green.", "end_turn")]).facts(Some("idle"), None);
+        assert_eq!((f.state, f.now.as_str()), (Some(State::Finished), "Fixed the error in refund.ts."), "the word error is not a failure");
+        let f = talk(&[says("Done.\n\nIs there anything else you need?", "end_turn")]).facts(Some("idle"), None);
+        assert_eq!(f.state, Some(State::Finished), "a pleasantry is not a question");
+        // A new request must not show the previous turn's last words.
+        let f = talk(&[says("Fixed it.", "end_turn"), person("now the docs")]).facts(Some("busy"), None);
+        assert_eq!((f.ask.as_str(), f.now.as_str(), f.state), ("now the docs", "Thinking", Some(State::Working)));
+        // Notes the harness files as user messages are not what the person asked.
+        let note = serde_json::json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":"a background task finished"}});
+        assert_eq!(talk(&[note]).facts(None, None).ask, "make the refund test pass");
+        let f = talk(&[person("[Request interrupted by user]")]).facts(Some("idle"), None);
+        assert_eq!((f.state, f.now.as_str()), (Some(State::Idle), "You stopped it"));
+        let f = talk(&[does("Bash", serde_json::json!({"command":"curl -H token:hunter2hunter2 x.test"}))]).facts(Some("busy"), None);
+        assert!(!f.now.contains("hunter2"), "a row showed a secret: {}", f.now);
+
+        // `ts` is shown as an age, so it has to be the real clock, across years and leap days.
+        assert_eq!(timeline::epoch_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(timeline::epoch_secs("2024-02-29T12:00:00.5Z"), Some(1_709_208_000));
+        assert_eq!(timeline::epoch_secs("2026-12-23T08:05:00Z"), Some(1_798_013_100));
+
+        // Read forward from where it stopped, and never half a line.
+        let p = std::env::temp_dir().join(format!("mars-facts-{}.jsonl", std::process::id()));
+        std::fs::write(&p, format!("{}\n{}", person("first"), &says("Half", "end_turn").to_string()[..20]))?;
+        let mut c = Conversation::at("c", p.clone());
+        c.refresh()?;
+        assert_eq!(c.facts(None, None).ask, "first");
+        std::fs::write(&p, format!("{}\n{}\n", person("first"), says("Whole reply.", "end_turn")))?;
+        c.refresh()?;
+        assert_eq!(c.facts(None, None).now, "Whole reply.", "the finished line was not picked up");
+        std::fs::remove_file(&p)?;
+        assert!(c.refresh().is_err(), "a vanished transcript must say so");
+
+        // The briefing is counted from the rows.
+        use briefing::Verdict as V;
+        let b = facts::brief([(V::Running, "a", "x"), (V::Blocked, "Refunds", "Push it?"), (V::Failed, "deploy", "closed"), (V::Context, "sh", "")].into_iter());
+        assert_eq!(b, "1 waiting on you, 1 failed. 1 working.\n\nRefunds: Push it?");
+        assert_eq!(facts::brief([(V::Context, "sh", "")].into_iter()), "Nothing is running and nothing is waiting on you.");
+        println!("[selfcheck] facts: rows come from the conversation, not the screen ... PASS");
+    }
+
+    // A real zsh and a real bash, opened as Mars opens them: each command, how it ended, its last
+    // line, and the person's own startup files still in charge.
+    #[cfg(unix)]
+    {
+        let home = std::path::PathBuf::from(format!("/tmp/mars-sh-{}", std::process::id()));
+        std::fs::create_dir_all(&home)?;
+        std::fs::write(home.join(".zshrc"), "PROMPT='mine%# '\nHISTFILE=$HOME/.mine\nprecmd() { SEEN=$? }\n")?;
+        std::fs::write(home.join(".bashrc"), "PS1='mine\\$ '\nPROMPT_COMMAND='SEEN=$?'\n")?;
+        let (had_home, had_shell, had_z) = (std::env::var_os("HOME"), std::env::var_os("SHELL"), std::env::var_os("ZDOTDIR"));
+        std::env::set_var("HOME", &home);
+        std::env::remove_var("ZDOTDIR");
+        for shell in ["/bin/zsh", "/usr/bin/zsh", "/bin/bash", "/opt/homebrew/bin/bash"] {
+            if !std::path::Path::new(shell).exists() { continue; }
+            std::env::set_var("SHELL", shell);
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut t = terminal::spawn(0, 24, 100, 100, 100_000, Some(home.clone()), None, None, std::time::Duration::from_millis(250), tx)?;
+            let until = |t: &mut terminal::Term, what: &str, ok: &dyn Fn(&terminal::Term) -> bool| {
+                for _ in 0..200 {
+                    t.flush_startup_input();
+                    if ok(t) { return; }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                panic!("{shell}: {what}\nran: {:?}\n{}", t.ran(), t.screen().contents());
+            };
+            until(&mut t, "the person's own prompt is missing", &|t| t.screen().contents().contains("mine"));
+            assert_eq!(t.ran(), None, "{shell}: a shell that ran nothing reported a command");
+            t.send_bytes(b"echo working; echo deploy window is closed; (exit 7)\n");
+            until(&mut t, "the failed command was not reported", &|t| t.ran().is_some_and(|r| r.ended.is_some()));
+            let r = t.ran().unwrap();
+            assert_eq!((r.command.as_str(), r.ended.unwrap().1, r.line.as_str()),
+                ("echo working; echo deploy window is closed; (exit 7)", Some(7), "deploy window is closed"), "{shell}");
+            t.send_bytes(b"echo \"code $SEEN z=[$ZDOTDIR] h=$HISTFILE\"\n");
+            until(&mut t, "the second command was not reported", &|t| t.ran().is_some_and(|r| r.line.starts_with("code")));
+            let line = t.ran().unwrap().line;
+            assert!(line.starts_with("code 7 z=[]"), "{shell}: a person's own prompt hook lost the exit code, or our folder leaked: {line}");
+            assert!(!shell.ends_with("zsh") || line.ends_with(".mine"), "{shell}: history moved: {line}");
+            t.send_bytes(b"\n");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(t.ran().unwrap().command.contains("SEEN"), "{shell}: an empty line counted as a command");
+        }
+        for (k, v) in [("HOME", had_home), ("SHELL", had_shell), ("ZDOTDIR", had_z)] {
+            match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) }
+        }
+        let _ = std::fs::remove_dir_all(&home);
+        println!("[selfcheck] shells: zsh and bash report commands, and keep the person's setup ... PASS");
+    }
+
+    // Whatever asks, the key on the screen stays here. Read off the socket, not off the prompt.
+    {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/v1", l.local_addr()?);
+        let seen = std::thread::spawn(move || {
+            let mut calls = Vec::new();
+            for _ in 0..1 {
+                let (mut s, _) = l.accept().unwrap();
+                let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+                loop {
+                    let n = s.read(&mut buf).unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                    if n == 0 || got.ends_with(b"}") { break; }
+                }
+                let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 48\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"The model does not exist\"}}");
+                calls.push(String::from_utf8_lossy(&got).into_owned());
+            }
+            calls
+        });
+        let cfg = agent::AgentConfig { url, key: "k".into(), model: "retired-model".into(), provider: "custom", max_tokens: 10, temperature: 0.0, broker_sock: None };
+        let msgs = || agent::build_watch_messages(app::WatchReason::Quiet, "KEY=sk-ant-api03-abcdefghij0123456789XYZ\nport 8080", None, 0);
+        assert!(agent::chat(&cfg, msgs(), "summarize").is_err());
+        let calls = seen.join().unwrap();
+        assert!(calls[0].contains("port 8080") && calls[0].contains("[REDACTED]") && !calls[0].contains("abcdefghij"),
+            "a key left the machine: {}", calls[0]);
+        // The listener is gone, so a second try over the network would say "refused".
+        let e = agent::chat(&cfg, msgs(), "summarize").unwrap_err().to_string();
+        assert!(e.contains("no longer offered"), "a retired model was asked again: {e}");
+        println!("[selfcheck] agent: no key leaves, and a retired model is asked once ... PASS");
+    }
+
     // 62. The board says what a pane is RUNNING, so an agent reads as one.
     //
     // The daemon has always known (`Terminal::foreground_command`), but nothing carried it to the
@@ -10501,6 +10507,7 @@ fi
             stall_secs: stall,
             prompt: prompt.map(str::to_string),
             asks: false,
+            finished: None,
         };
         let now = 1_000_000u64;
 
@@ -10543,6 +10550,11 @@ fi
         assert!(n.body.contains("proceed"), "the body carries the evidence, not a paraphrase");
         assert!(n.stakes.is_some(), "a prompt on screen means the stakes ARE derivable");
 
+        // An agent whose turn is over says what it said last, not that it went quiet.
+        let over = PaneFacts { verdict: "done".into(), finished: Some("Fixed the refund test.".into()), ..agent(900, None) };
+        let f = push_candidate(&[over], false, &HashMap::new(), now, &t).expect("a finished agent should notify");
+        assert_eq!((f.title.as_str(), f.body.as_str()), ("claude finished in terminal 2", "Fixed the refund test."));
+
         // No prompt means we do not know what happens next — so we do not claim to.
         let quiet = push_candidate(&[agent(900, None)], false, &HashMap::new(), now, &t)
             .expect("a stalled agent still notifies");
@@ -10568,6 +10580,7 @@ fi
                 stall_secs: stall,
                 prompt: Some("proceed?".into()),
                 asks: false,
+            finished: None,
             };
             let mut sent: HashMap<String, u64> = HashMap::new();
             let a = push_candidate(&[other("terminal 2", 900)], false, &sent, now, &t)
@@ -11285,7 +11298,7 @@ fi
         // The cost boundary that makes the above affordable: free enrichment for any reader,
         // model spend only under attention. An unwatched session fills its summaries from the
         // deterministic tier-0 triage and stops there — no provider is contacted.
-        app.rover_summaries.clear();
+        app.facts.clear();
         app.board_has_reader = true;
         app.rover_active = false;
         app.frame_tick = 0;
@@ -11295,9 +11308,6 @@ fi
         }
         assert!(!app.bg_busy,
             "an unwatched session started a background model call");
-        assert!(app.rover_summaries.values().all(|s| s.provider == "tier-0"),
-            "an unwatched session spent a model call on a summary: {:?}",
-            app.rover_summaries.values().map(|s| s.provider.clone()).collect::<Vec<_>>());
         println!("[selfcheck] rover: an unwatched board is enriched free, never paid ... PASS");
     }
 
