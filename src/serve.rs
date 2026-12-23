@@ -923,6 +923,8 @@ pub fn serve_main(session_arg: Option<String>) -> Result<()> {
         let (socket, instance_id, session_dir) = (socket.clone(), instance_id.clone(), session_dir.clone());
         thread::spawn(move || accept_loop(listener, socket, instance_id, session_dir))
     };
+    // Alerts leave by this machine's own connection, so they do not wait for the tunnel.
+    thread::spawn(crate::push::watch);
     let (_tunnel, base, attached) = start_tunnel(port)?;
     if let Some(api) = attached {
         println!("  riding the ngrok agent at {api} — endpoint {} added, removed when this bridge stops", attach_name(port));
@@ -1187,6 +1189,7 @@ pub fn notify_frame_from_board(
             // short-lived commands that case covers.
             stall_secs: r["quietSecs"].as_u64().or_else(|| r["ageSecs"].as_u64()).unwrap_or(0),
             prompt: r["blocked"]["prompt"].as_str().map(str::to_string),
+            asks: r["blocked"]["options"].as_array().is_some_and(|o| !o.is_empty()),
         })
         .collect();
     let n = crate::manager::push_candidate(&facts, watched, sent, ts, t)?;
@@ -2011,6 +2014,7 @@ fn reprint_running(session: &str, reset: bool) -> Result<()> {
 pub fn reset_main(session_arg: Option<String>) -> Result<()> {
     let session = resolve_session(session_arg)?;
     write_token(&mint_token()?);
+    crate::push::forget_all();
     if running_tunnel_url().is_some() {
         reprint_running(&session, true)
     } else {
@@ -4139,6 +4143,36 @@ fn handle_client_msg(
             let want = v.get("t").and_then(|t| t.as_str()).unwrap_or_default().to_string();
             let session_name = socket.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
             let _ = tx.send(manager_view_json(&want, &session_name));
+        }
+        // Alerts for a phone with Rover closed (see `push.rs`).
+        Some("push.set") => {
+            let id = v["id"].as_str().unwrap_or("").to_string();
+            let error = match (crate::push::Phone::from_frame(&v), crate::push::store_path()) {
+                (Some(p), Some(path)) => crate::push::add_at(&path, p).err().map(|e| e.to_string()),
+                (None, _) => Some("this machine cannot send to that phone's push address".into()),
+                (_, None) => Some("this machine has no home directory to keep it in".into()),
+            };
+            let _ = tx.send(crate::push::status_json(&id, error.as_deref(), false));
+        }
+        Some("push.clear") => {
+            let id = v["id"].as_str().unwrap_or("");
+            let error = crate::push::store_path().and_then(|p| crate::push::remove_at(&p, id).err()).map(|e| e.to_string());
+            let _ = tx.send(crate::push::status_json(id, error.as_deref(), false));
+        }
+        Some("push.seen") => {
+            crate::push::seen(v["id"].as_str().unwrap_or(""), v["on"].as_bool().unwrap_or(false), crate::worklog::now_secs());
+        }
+        Some("push.test") => {
+            let id = v["id"].as_str().unwrap_or("").to_string();
+            let tx2 = tx.clone();
+            thread::spawn(move || {
+                let phone = crate::push::store_path().and_then(|p| crate::push::load_from(&p).into_iter().find(|x| x.id == id));
+                let result = match phone {
+                    Some(p) => crate::push::deliver(&p, &crate::push::test_message(&p), crate::worklog::now_secs()).map_err(|(_, why)| why),
+                    None => Err("alerts are not on for this phone".into()),
+                };
+                let _ = tx2.send(crate::push::status_json(&id, result.as_ref().err().map(String::as_str), result.is_ok()));
+            });
         }
         // Rover's speech key (see `speech.rs`). The key arrives once, in `speech.set`, and no
         // reply carries it back — every answer is `speech_status`, built from what may be shown.

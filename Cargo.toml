@@ -50,7 +50,7 @@ syntax = ["dep:syntect"]
 # OFF by default so the base binary stays lean and pays zero cost — the WS/QR deps are
 # only compiled for a `cargo build --features web`. The bridge is a second client of the
 # existing session socket; the daemon protocol is unchanged.
-web = ["dep:tungstenite", "dep:qrcodegen"]
+web = ["dep:tungstenite", "dep:qrcodegen", "dep:ring"]
 
 [dependencies]
 # Pure-Rust syntax highlighting: `fancy-regex` avoids the Oniguruma C dependency so
@@ -76,6 +76,8 @@ termimad = "0.35"
 # no rustls crypto provider of its own — the one it finds is the `ring` that ureq already enables.
 tungstenite = { version = "0.24", optional = true, features = ["rustls-tls-webpki-roots"] }
 qrcodegen = { version = "1.8", optional = true }
+# Alerts to a closed phone (`push.rs`) are encrypted and signed. The same `ring` ureq already builds.
+ring = { version = "0.17", optional = true }
 
 # Platform-specific: reached ONLY through `src/sys/` (the platform abstraction
 # layer). `libc` backs the Unix adapter; `getrandom` plus HMAC-SHA256 provide

@@ -54,6 +54,8 @@ mod syntax;
 // The Rover bridge (`mars serve` / `mars qr`) is optional; without `web` it isn't
 // compiled at all (no stub needed — its CLI arms print a rebuild hint instead).
 #[cfg(feature = "web")]
+mod push;
+#[cfg(feature = "web")]
 mod serve;
 mod speech;
 mod worklog;
@@ -10498,6 +10500,7 @@ fi
             cmd: Some("claude".into()),
             stall_secs: stall,
             prompt: prompt.map(str::to_string),
+            asks: false,
         };
         let now = 1_000_000u64;
 
@@ -10564,6 +10567,7 @@ fi
                 cmd: Some("claude".into()),
                 stall_secs: stall,
                 prompt: Some("proceed?".into()),
+                asks: false,
             };
             let mut sent: HashMap<String, u64> = HashMap::new();
             let a = push_candidate(&[other("terminal 2", 900)], false, &sent, now, &t)
@@ -10669,6 +10673,61 @@ fi
             "watched sessions never notify, and the wire must pass that through");
 
         println!("[selfcheck] push: a real board shape reaches the gates ... PASS");
+
+        // AN AGENT'S OWN QUESTION. A permission menu arrives as `blocked` with choices, which the
+        // stall gate has never accepted, so the clearest reason to buzz a phone buzzed nothing.
+        let ask = |quiet: u64| serde_json::json!({ "session": "sc-wire", "rows": [
+            {"id": "2", "name": "terminal 2", "verdict": "blocked", "paneId": "9", "cmd": "claude", "quietSecs": quiet,
+             "blocked": {"prompt": "Do you want to make this edit to x.rs?", "options": [{"label": "Yes", "keys": "1"}]}},
+        ]}).to_string();
+        let mut sent: HashMap<String, u64> = HashMap::new();
+        let mut go = |quiet: u64, ts: u64, looking: bool| crate::serve::notify_frame_from_board(&ask(quiet), looking, &mut sent, ts, &t);
+        assert!(go(30, 10_000, false).is_none(), "a question answered at the keyboard within a minute must not buzz");
+        assert!(go(70, 10_040, true).is_none(), "nor one already on that phone's screen");
+        let q: serde_json::Value = serde_json::from_str(&go(70, 10_040, false).expect("a standing question must alert")).unwrap();
+        assert_eq!(q["body"], "Do you want to make this edit to x.rs?");
+        assert!(go(1_270, 11_240, false).is_none(), "the same unanswered question must be told once");
+        assert!(go(65, 11_500, false).is_some(), "a new question in the same pane must be told");
+        println!("[selfcheck] push: an agent's question alerts once, and the next one alerts again ... PASS");
+
+        // THE RFC'S OWN EXAMPLE (8291, appendix A): the bytes a push service and a phone expect.
+        use base64::Engine;
+        let b = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).unwrap();
+        let ours = b("BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8");
+        let theirs = b("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4");
+        let salt: [u8; 16] = b("DGv6ra1nlYgDCS1FRnbzlw").try_into().unwrap();
+        let sealed = crate::push::seal(&b("kyrL1jIIOHEzg3sM2ZWRHDRB62YACZhhSlknJ672kSs"), &ours, &theirs,
+            &b("BTBZMqHH6r4Tts7J_aSIgg"), &salt, b"When I grow up, I want to be a watermelon").unwrap();
+        assert_eq!(sealed, b("DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"));
+        println!("[selfcheck] push: a notice is sealed exactly as RFC 8291's example ... PASS");
+
+        // A paired client chooses the address this machine posts to, so only push services are taken.
+        for ok in ["https://fcm.googleapis.com/fcm/send/x", "https://web.push.apple.com/x"] {
+            assert!(crate::push::push_service(ok).is_some(), "{ok}");
+        }
+        for no in ["http://fcm.googleapis.com/x", "https://127.0.0.1/x", "https://fcm.googleapis.com.evil.test/x",
+                   "https://fcm.googleapis.com@evil.test/x", "https://evilpush.apple.com/x"] {
+            assert!(crate::push::push_service(no).is_none(), "{no}");
+        }
+        // A dead address stays known as dead when the phone offers it again, and a new one replaces it.
+        let store = std::env::temp_dir().join(format!("mars-sc-push-{}.json", std::process::id()));
+        let phone = |endpoint: &str| crate::push::Phone {
+            id: "p".into(), endpoint: endpoint.into(), p256dh: String::new(), auth: String::new(),
+            key: String::new(), public: String::new(), app: String::new(), gone: false,
+        };
+        crate::push::add_at(&store, phone("old")).unwrap();
+        crate::push::mark_gone_at(&store, "old").unwrap();
+        crate::push::add_at(&store, phone("old")).unwrap();
+        assert!(crate::push::load_from(&store)[0].gone, "offering a dead address again must not revive it");
+        crate::push::add_at(&store, phone("new")).unwrap();
+        let now_kept = crate::push::load_from(&store);
+        assert!(now_kept.len() == 1 && !now_kept[0].gone, "a new address must replace the dead one");
+        let _ = std::fs::remove_file(&store);
+        println!("[selfcheck] push: a dead address is remembered until the phone sends a new one ... PASS");
+        crate::push::seen("sc-phone", true, 1_000);
+        assert!(crate::push::on_screen("sc-phone", 1_030), "a phone that just said so is looking");
+        assert!(!crate::push::on_screen("sc-phone", 1_060), "a suspended phone must stop counting as looking");
+        println!("[selfcheck] push: only push services are posted to, and a silent phone is not looking ... PASS");
     }
 
     // ── BRIEFS: THE ARTIFACT, AND THE GATE THAT FAILS CLOSED ─────────────────────────────────
