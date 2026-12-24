@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+Every row says what its pane is doing, from the record instead of a model's guess.
+
+### Changed
+
+- **Rows are read, not guessed.** An agent's row shows its conversation's title, what you last
+  asked and the latest thing it did, said or is asking. A shell's row shows the last command, how
+  it ended and its last line. The board, tab marks, briefing, watches, alerts, goals and name
+  suggestions all read the same facts, so they cannot disagree.
+- **No model runs unless you ask.** Automatic summaries, briefings, names and goals no longer call
+  one. Questions, shell translation and Explain (`s` in the workspaces panel) still do.
+- **zsh and bash report their commands.** Mars loads a small hook after your own startup files. Your
+  prompt, history file and settings stay as they are.
+
+### Fixed
+
+- **Keys on the screen stay on the machine.** Key-like strings are now removed from every request,
+  not only from searched history.
+- A prose question from an agent counts as waiting on you; it used to read as idle.
+- A conversation is found when the agent was started in a different folder from its pane.
+- A model the provider has retired is asked once, not on every call.
+- An upgraded Mars takes over from an older `mars keyd` still running with the old model list.
+
 ## 0.7.11
 
 A Rover link reaches the session it was made for, even after that session is renamed.

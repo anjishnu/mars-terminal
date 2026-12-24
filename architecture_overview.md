@@ -360,10 +360,11 @@ configured for one means to use it) → `ANTHROPIC_API_KEY` → `OPENAI_API_KEY`
 honored. Most providers speak the OpenAI-compatible `/chat/completions` shape;
 Anthropic's Messages API and Bedrock's Converse API get their own branches in
 `chat_inner`. Fire-and-forget entry points (`ask`, `translate_shell`,
-`watch_summary`, `auto_name`, `name_session`, `infer_mission`, `capture_goals`,
-`shift_brief`) each spawn a thread and deliver `AgentEvent`s over the caller's
-channel — nothing here ever blocks the UI; `App::tick` drains results. `ask` and
-`shift_brief` stream, so text appears as it arrives.
+`summarize_surface`) each spawn a thread and deliver `AgentEvent`s over the caller's
+channel — nothing here ever blocks the UI; `App::tick` drains results. `ask` streams, so
+text appears as it arrives. All three start from a person: what a pane is doing, tab names,
+goals and the briefing are read off the record by `facts.rs`, with no model. Every message
+passes `redact.rs` in `chat_inner`, the one place a request leaves from.
 
 The system prompt is a contract: be terse, ground answers in the embedded live
 screen and the `registry_context()` action catalog, and end with **exactly one

@@ -262,6 +262,12 @@ pub fn detect_broker_sock() -> Option<String> {
 /// ~/.mars/auth.sock. No-op if a key is already brokered, none is configured, or one is
 /// listening. Called on each session launch; idempotent.
 pub fn ensure_broker() {
+    // An upgrade leaves the old service running with the old release's model list. The new one
+    // takes over its socket (see `keyd_main`), and exits untouched if it has no key to serve.
+    if broker_socket_path().is_ok_and(|p| outdated(&p)) {
+        spawn_keyd();
+        return;
+    }
     let cfg = AgentConfig::from_env();
     if cfg.provider == "broker" || !cfg.is_configured() {
         return; // already going through a broker, or no key to serve
@@ -269,6 +275,10 @@ pub fn ensure_broker() {
     if detect_broker_sock().is_some() {
         return; // one is already listening
     }
+    spawn_keyd();
+}
+
+fn spawn_keyd() {
     let Ok(exe) = std::env::current_exe() else { return };
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("keyd");
@@ -277,6 +287,16 @@ pub fn ensure_broker() {
         .stderr(std::process::Stdio::null());
     crate::sys::daemon::detach(&mut cmd); // survive this TTY
     let _ = cmd.spawn();
+}
+
+/// Is the live broker older than this program? Its socket is made when it starts, so an installed
+/// binary newer than the socket means the service predates the install.
+fn outdated(sock: &std::path::Path) -> bool {
+    let made = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let newer = std::env::current_exe().ok().and_then(|exe| made(&exe)) > made(sock);
+    made(sock).is_some()
+        && newer
+        && crate::sys::control::probe(sock) == crate::sys::control::Probe::Live
 }
 
 /// The forwarded socket's name carries the HOME machine's uid, which rarely
@@ -347,7 +367,12 @@ pub fn keyd_main() -> Result<()> {
                      stop the old keyd or run `mars killall`"
                 );
             }
-            crate::sys::control::Probe::Live => {}
+            // Taking the name is enough: the old service keeps running with nobody able to reach it.
+            crate::sys::control::Probe::Live => {
+                if outdated(&path) {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
         }
     }
     let listener = crate::sys::control::bind(&path)
@@ -505,7 +530,12 @@ pub fn chat_via_broker(
 /// proceeds either way (a keyless box just won't have an agent).
 pub(crate) fn ensure_keyd(home_sock: &std::path::Path) -> bool {
     match crate::sys::control::probe(home_sock) {
-        crate::sys::control::Probe::Live => return true,
+        crate::sys::control::Probe::Live => {
+            if outdated(home_sock) {
+                spawn_keyd();
+            }
+            return true;
+        }
         crate::sys::control::Probe::Indeterminate => {
             eprintln!(
                 "mars ssh: the home broker endpoint exists but cannot be authenticated; \

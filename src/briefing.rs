@@ -86,62 +86,20 @@ pub struct ReportRow {
     pub settling: bool,
 }
 
-impl ReportRow {
-    /// A compact evidence line for the narrative prompt (deterministic facts the
-    /// model turns into prose).
-    pub fn evidence(&self) -> String {
-        let mut s = format!("{} {}", self.verdict.glyph(), self.text);
-        if !self.tab.is_empty() {
-            s = format!("[{}] {s}", self.tab);
-        }
-        if let Some(d) = self.dur_secs.filter(|d| *d > 0) {
-            s.push_str(&format!(" (ran {})", fmt_secs(d)));
-        }
-        if let Some(x) = self.exit {
-            s.push_str(&format!(" [exit {x}]"));
-        }
-        if let Some(e) = &self.error_excerpt {
-            let one = e.lines().next().unwrap_or("").trim();
-            if !one.is_empty() {
-                s.push_str(&format!(" — {}", one.chars().take(160).collect::<String>()));
-            }
-        }
-        s
-    }
-}
-
 pub struct ShiftReport {
     pub away_secs: u64,
     pub mission: Option<String>,
     pub rows: Vec<ReportRow>,
     /// One suggested next move, shown only when a row failed or blocked.
     pub suggestion: Option<String>,
-    /// The plain-English, persona-voiced situation report — the star of the
-    /// overlay. Streams in token by token above the row manifest; starts with a
-    /// deterministic one-liner so the frame is never blocked on the model.
+    /// The plain-English situation report, counted from the rows.
     pub narrative: String,
-    /// The narrative is still streaming from the model.
-    pub narrative_streaming: bool,
-    /// The first model delta has landed — the templated line has been replaced.
-    pub narrative_from_model: bool,
     /// Compact manifest distillation, logged when the briefing finalizes so the
     /// next return can report progress against it (continuity).
     pub facts: String,
-    /// When the first model delta landed — the origin for the typewriter reveal,
-    /// so the prose types in at a steady rate behind a cursor rather than in the
-    /// ragged bursts the network delivers. None until the model starts speaking.
-    pub stream_started_at: Option<std::time::Instant>,
     /// Millis timestamp when the overlay first rendered (for instrumentation).
     pub shown_at: std::time::Instant,
 }
-
-/// The mission-control words that flash, one after another, while the briefing
-/// call is in flight — shown in place of the deterministic backup line so the
-/// prose types into a clean slot instead of visibly swapping a stub for the model
-/// text. Cycled by the frame clock.
-pub const BRIEF_LOADING: &[&str] = &["booting", "syncing", "triaging", "collating", "briefing"];
-/// How long each loading word holds before the next (ms).
-pub const LOADING_FLASH_MS: u128 = 200;
 
 /// Tier-0 verdict for one pane, from evidence alone.
 pub struct Triage {
@@ -462,9 +420,7 @@ impl ShiftReport {
         self.rows.sort_by_key(|r| r.verdict);
     }
 
-    /// The deterministic briefing shown instantly (keyless sessions keep it; a
-    /// keyed session replaces it with the persona-voiced version as it streams).
-    /// Plain English from the counts — never blocked on a model, never wrong.
+    /// Plain English from the counts.
     pub fn deterministic_narrative(&self) -> String {
         let n = |v: Verdict| self.rows.iter().filter(|r| r.verdict == v).count();
         let (failed, blocked, done, running) =

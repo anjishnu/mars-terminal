@@ -34,7 +34,7 @@ pub fn load() -> Option<String> {
             }
             s.lines()
                 .filter(|l| !l.trim_start().starts_with('#')) // seeded header comments
-                .map(crate::retrieval::redact)
+                .map(crate::redact::redact)
                 .collect::<Vec<_>>()
                 .join("\n")
         }

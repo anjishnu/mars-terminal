@@ -116,7 +116,7 @@ pub fn check() -> Result<bool> {
         None => println!("model    ✓ {}", model_ok(&cfg, chosen)),
         Some(p) => {
             fine = false;
-            println!("model    ✗ {p} — summaries and briefings are keyword guesses     fix: mars setup");
+            println!("model    ✗ {p} — Mars can't answer questions or explain a pane     fix: mars setup");
         }
     }
     if integration::manager_on() {

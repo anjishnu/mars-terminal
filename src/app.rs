@@ -181,26 +181,6 @@ pub struct WatchState {
 #[derive(Clone, Copy)]
 pub enum WatchReason { Exit, Quiet }
 
-/// One cached Rover MAP result: the phone-facing one-line summary of a
-/// workspace, plus the hash of the RAW tail it was computed from (the
-/// incremental key — a pane is only re-summarized when its tail hash changes)
-/// and the provider provenance shown on the phone.
-#[derive(Clone)]
-pub struct RoverSummary {
-    pub text: String,
-    pub tail_hash: u64,
-    pub provider: String,
-}
-
-/// Stable hash of a string — the incremental key for the Rover map/reduce (only
-/// re-summarize a pane whose tail changed; only re-brief when a summary changed).
-fn hash_str(s: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
-}
-
 /// A request to highlight a buffer, handed to the background syntax worker. Carries a
 /// content snapshot so the worker never touches live app state on its thread.
 // Without the `syntax` feature the stub worker ignores the payload — don't warn.
@@ -354,53 +334,6 @@ pub struct AwayEvent {
 /// Digest section — failures first.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AwayKind { NeedsYou, Done, Context }
-
-/// A background task that may be retried. Recorded on OUTCOME, never on dispatch.
-///
-/// The bug this exists to prevent: naming marked a tab "attempted" immediately before the LLM
-/// call, so any failure — a provider out of credit, a broker that could not resolve DNS —
-/// retired that tab permanently, and a transient blip became indistinguishable from a
-/// deliberate decision. Backoff makes a failure cost a delay instead of the feature.
-#[derive(Clone, Debug, Default)]
-pub struct Attempt {
-    /// How many times we have dispatched and lost.
-    pub failures: u32,
-    /// Frame tick before which we will not try again.
-    pub next_tick: u64,
-    /// Settled: named, manually renamed, or out of retries. Never tried again.
-    pub done: bool,
-}
-
-/// Backoff between naming retries. Short enough that a blip costs a minute, long enough that a
-/// genuinely dead provider is not hammered; after the last one the task goes dormant.
-const ATTEMPT_BACKOFF_SECS: [u64; 3] = [60, 300, 1800];
-
-impl Attempt {
-    /// May we dispatch on this tick?
-    pub fn ready(&self, tick: u64) -> bool {
-        !self.done && tick >= self.next_tick
-    }
-    /// Sent — hold off until the outcome lands, then let `succeeded`/`failed` decide. The hold
-    /// is what stops a slow call being dispatched again every tick.
-    pub fn dispatch(&mut self, tick: u64, poll_ms: u64) {
-        self.next_tick = tick + (30_000 / poll_ms.max(1)).max(1);
-    }
-    pub fn succeeded(&mut self) {
-        self.done = true;
-    }
-    /// Schedule the next try, or go dormant once the schedule is exhausted.
-    pub fn failed(&mut self, tick: u64, poll_ms: u64) {
-        let i = self.failures as usize;
-        self.failures += 1;
-        match ATTEMPT_BACKOFF_SECS.get(i) {
-            Some(secs) => self.next_tick = tick + (secs * 1000 / poll_ms.max(1)).max(1),
-            None => self.done = true,
-        }
-    }
-    pub fn settle(&mut self) {
-        self.done = true;
-    }
-}
 
 pub struct App {
     pub buffers: HashMap<BufferId, Buffer>,
@@ -569,17 +502,12 @@ pub struct App {
     pub ask_scroll: usize,
     /// Auto-naming state: one request in flight; tabs already tried.
     pub bg_busy: bool,
-    /// Rover Mission Control (map → reduce), daemon-owned. Only runs while a phone
-    /// is subscribed (`rover_active`); results are pushed in the board/briefing
-    /// frames and the phone purely renders them.
-    ///
-    /// MAP cache: one cached one-line summary per workspace terminal, keyed by
-    /// TermId. Incremental — a pane is re-summarized only when its raw-tail hash
-    /// changes, so idle workspaces are never re-summarized.
-    pub rover_summaries: HashMap<TermId, RoverSummary>,
-    /// The (TermId, tail_hash) currently out to the model, so the landing result
-    /// is stored against the tail it was actually computed from.
-    rover_map_inflight: Option<(TermId, u64)>,
+    /// What each pane is doing, read from its own records on a slow timer. Every view of a pane
+    /// (row, tab label, briefing, alert) reads this, so none of them can disagree.
+    pub facts: HashMap<TermId, crate::facts::Facts>,
+    conversations: HashMap<TermId, crate::facts::Conversation>,
+    /// An answer to "explain this pane", and when it came. The only summary a model writes.
+    explained: HashMap<TermId, (String, u64)>,
     /// What each board pane is actually RUNNING (`claude`, `cargo`, …), sampled.
     ///
     /// Mars has always been able to answer this — `Terminal::foreground_command()` asks the PTY's
@@ -592,30 +520,7 @@ pub struct App {
     /// the push cadence, which must stay pure and cheap; this is filled on a slow timer instead,
     /// and a running command changes far slower than the board is pushed.
     pub fg_commands: std::collections::HashMap<TermId, String>,
-    /// The last MAP failure per workspace: what went wrong, and the tick it happened on.
-    ///
-    /// Two jobs, both learned from one incident. It BACKS OFF — a pane whose upgrade just failed
-    /// is not retried on the next tick, because "still tier-0" was the only retry condition and a
-    /// dead endpoint therefore got hammered forever. And it is REPORTABLE — the row can say the
-    /// summary is stale because the model could not be reached, instead of showing a deterministic
-    /// line that looks like a considered answer.
-    rover_map_failed: std::collections::HashMap<TermId, (String, u64)>,
-    /// REDUCE result: the composed live mission briefing pushed to the phone.
-    pub rover_brief: Option<String>,
-    /// Whether the current `rover_brief` is the deterministic placeholder (host
-    /// had no key / the reduce couldn't run) rather than a model-composed
-    /// narrative. Flagged on the pushed briefing frame so the phone escalates it
-    /// to the Lovable fallback instead of treating it as the real briefing.
-    rover_brief_fallback: bool,
-    /// Signature (summaries + verdicts + mission) the current `rover_brief` was
-    /// composed from — the reduce only re-runs when this changes.
-    rover_brief_sig: u64,
-    /// The previous briefing text, for the reduce's `{prev}` continuity block.
-    rover_prev_brief: String,
-    /// A phone is subscribed → spend tokens on the map/reduce; idle otherwise.
-    ///
-    /// This is ATTENTION: a human looking at THIS session right now. It is the right gate for
-    /// model spend and the wrong one for everything else — see `board_has_reader`.
+    /// A phone is subscribed: a human looking at THIS session right now.
     pub rover_active: bool,
     /// Someone will READ this board: a phone glancing, or the manager's snapshot tick, which
     /// runs for every session on this host for as long as the daemon lives. Gates the
@@ -630,12 +535,6 @@ pub struct App {
     /// The line the phone greeted the captain with this session — fed to the briefing so the
     /// narrative continues from it instead of repeating or contradicting it.
     pub rover_greeting: String,
-    /// Naming attempts per tab. Recorded on OUTCOME, never on dispatch: the previous
-    /// `HashSet<TabId>` was inserted BEFORE the call, so one transient failure retired that
-    /// tab's naming for the life of the daemon — which is how auto-naming went silent for
-    /// three days after an out-of-credit provider. A key present with `done` means settled
-    /// (named, or manually renamed, or out of retries).
-    auto_name_attempts: std::collections::HashMap<TabId, Attempt>,
     /// A generated name the agent RECOMMENDS, per tab, and for the session. Never applied on its
     /// own. Auto-applying moved the session's socket (it is named after the session) out from
     /// under everything holding it by name — the Rover bridge, the launchd agent, the manager
@@ -650,8 +549,8 @@ pub struct App {
     /// accepted command is remembered for corrective memory).
     translate_call_id: Option<u64>,
     translate_request: Option<String>,
-    /// Session auto-naming: fired once per still-numeric session.
-    session_name_attempt: Attempt,
+    /// Tabs a person has named, a bare number included. Never offered another.
+    named_tabs: std::collections::HashSet<TabId>,
     /// Undo coalescing: the kind of edit run currently in progress.
     edit_run: EditRun,
     /// One-shot bypass for the live-terminal close gate: set by the confirm
@@ -805,24 +704,19 @@ impl App {
             agent_history: Vec::new(),
             ask_scroll: 0,
             bg_busy: false,
-            rover_summaries: HashMap::new(),
-            rover_map_inflight: None,
-            rover_map_failed: std::collections::HashMap::new(),
+            facts: HashMap::new(),
+            conversations: HashMap::new(),
+            explained: HashMap::new(),
             fg_commands: std::collections::HashMap::new(),
-            rover_brief: None,
-            rover_brief_fallback: false,
-            rover_brief_sig: 0,
-            rover_prev_brief: String::new(),
             rover_active: false,
             board_has_reader: false,
             rover_greeting: String::new(),
-            auto_name_attempts: std::collections::HashMap::new(),
             tab_name_suggestion: std::collections::HashMap::new(),
             session_name_suggestion: None,
+            named_tabs: Default::default(),
             shell_ready: false,
             translate_call_id: None,
             translate_request: None,
-            session_name_attempt: Attempt::default(),
             close_confirmed: false,
             force_close_confirm: false,
             term_sel: None,
@@ -941,11 +835,9 @@ impl App {
     }
     /// Did a PERSON name this tab, or is it still auto-named?
     ///
-    /// `settle()` is what a manual rename calls to opt out of auto-naming, so that flag already
-    /// carries the answer — exposed as a question rather than the map so the restore path and the
-    /// auto-namer cannot come to disagree about what "named" means.
+    /// One answer for the restore path and the name suggestions.
     pub fn tab_manually_named(&self, tab_id: crate::tab::TabId) -> bool {
-        self.auto_name_attempts.get(&tab_id).map(|a| a.done).unwrap_or(false)
+        self.named_tabs.contains(&tab_id)
     }
 
     /// Name the tab being restored right now — the one `restore_workspace` just built.
@@ -963,7 +855,7 @@ impl App {
             t.name = to.to_string();
             // Opt out of auto-naming, exactly as a live rename does — otherwise the restored name
             // is overwritten by the first auto-name tick and the reboot loses it a second way.
-            self.auto_name_attempts.entry(id).or_default().settle();
+            self.named_tabs.insert(id);
         }
     }
 
@@ -986,7 +878,7 @@ impl App {
             return false;
         };
         let id = self.tabs[idx].id;
-        self.auto_name_attempts.entry(id).or_default().settle(); // manual name opts out, as at the desk
+        self.named_tabs.insert(id); // manual name opts out, as at the desk
         self.tabs[idx].name = to.to_string();
         true
     }
@@ -1013,6 +905,9 @@ impl App {
             PaneContent::Terminal(tid) => tid,
             PaneContent::Editor(_) => return Verdict::Context,
         };
+        if let Some(v) = self.known_verdict(tid) {
+            return v;
+        }
         if let Some(w) = self.watches.get(&tid) {
             let judged = w
                 .verdict
@@ -1058,6 +953,25 @@ impl App {
             }
         }
         Verdict::Context // idle / quiet
+    }
+    /// The verdict the pane's own record settles, when it settles one.
+    fn known_verdict(&self, tid: TermId) -> Option<crate::briefing::Verdict> {
+        use crate::briefing::Verdict;
+        use crate::facts::State;
+        let f = self.facts.get(&tid)?;
+        let state = f.state?;
+        if f.from != "shell" {
+            return Some(state.verdict());
+        }
+        match state {
+            // A running command can still stall, or stop at a `[y/N]` only the screen shows.
+            State::Working => None,
+            // A typo, or a silent "no" (`grep` with no match), is not work that broke.
+            State::Failed(Some(127)) => Some(Verdict::Context),
+            State::Failed(Some(1)) if f.now.is_empty() => Some(Verdict::Context),
+            State::Finished if !self.terms.get(&tid)?.ran()?.long() => Some(Verdict::Context),
+            _ => Some(state.verdict()),
+        }
     }
     /// Has this pane had a command executing, printing nothing, for `stall_secs`?
     ///
@@ -1188,6 +1102,38 @@ impl App {
         ranked.into_iter().map(|(_, _, r)| r).collect()
     }
 
+    /// The conversation a pane running Claude Code holds.
+    ///
+    /// DISCOVERY IS EVIDENCE; ASSIGNMENT IS A CLAIM. Ask the live process
+    /// first, and fall back to what Mars typed only when the process will
+    /// not say — which is often, and is why the assignment exists at all.
+    ///
+    /// It was the other way round, and an assignment nothing could falsify
+    /// is not evidence. `restore_workspace` records the id it typed
+    /// `--resume` with; when that did not take — the agent came up in a
+    /// FRESH conversation instead, which is exactly what a restart produced
+    /// here — the pane went on naming a transcript that had stopped, and
+    /// outranked the process table saying otherwise. Every reader downstream
+    /// then showed a real transcript of the wrong thread, which from the
+    /// outside is indistinguishable from a pane that has stopped updating.
+    ///
+    /// The claim is also given an expiry, measured in BYTES rather than by
+    /// any clock. A resume that took makes the transcript grow; one that did
+    /// not leaves it exactly as long as it was. A clock test was written
+    /// first and was wrong: the previous daemon's dying agent flushes its
+    /// last lines seconds AFTER the new daemon starts, which is enough to
+    /// make a stopped thread look live. Growth has no such window.
+    fn chat_of(term: &crate::terminal::Term) -> Option<String> {
+        let pane_cwd = term.spawn_cwd.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        term.foreground_pid()
+            .and_then(|p| crate::session::claude_session_of_pub(p, &pane_cwd))
+            .or_else(|| {
+                term.assigned_chat
+                    .clone()
+                    .filter(|c| crate::conv::transcript_len(c) > term.assigned_chat_len)
+            })
+    }
+
     /// The mobile board as JSON — the Rover seam's `WorkspaceRow[]` plus the
     /// session name and a timestamp. Built from `bar_workspace_rows()` so the
     /// phone and the command bar read one ranking and one verdict. Pure; only
@@ -1204,6 +1150,10 @@ impl App {
                 let ItemKind::Surface(s) = kind else { return None };
                 let blocked = s.verdict == Verdict::Blocked;
                 let prompt = description.clone();
+                let facts = match self.panes.get(&s.pane_id).map(|p| &p.content) {
+                    Some(PaneContent::Terminal(t)) => self.facts.get(t),
+                    _ => None,
+                };
                 let kind = match self.panes.get(&s.pane_id).map(|p| &p.content) {
                     Some(PaneContent::Editor(_)) => "editor",
                     _ => "terminal",
@@ -1256,39 +1206,7 @@ impl App {
                     // full.
                     if let Some(term) = self.terms.get(t) {
                         if term.foreground_command().as_deref() == Some("claude") {
-                            // DISCOVERY IS EVIDENCE; ASSIGNMENT IS A CLAIM. Ask the live process
-                            // first, and fall back to what Mars typed only when the process will
-                            // not say — which is often, and is why the assignment exists at all.
-                            //
-                            // It was the other way round, and an assignment nothing could falsify
-                            // is not evidence. `restore_workspace` records the id it typed
-                            // `--resume` with; when that did not take — the agent came up in a
-                            // FRESH conversation instead, which is exactly what a restart produced
-                            // here — the pane went on naming a transcript that had stopped, and
-                            // outranked the process table saying otherwise. Every reader downstream
-                            // then showed a real transcript of the wrong thread, which from the
-                            // outside is indistinguishable from a pane that has stopped updating.
-                            //
-                            // The claim is also given an expiry, measured in BYTES rather than by
-                            // any clock. A resume that took makes the transcript grow; one that did
-                            // not leaves it exactly as long as it was. A clock test was written
-                            // first and was wrong: the previous daemon's dying agent flushes its
-                            // last lines seconds AFTER the new daemon starts, which is enough to
-                            // make a stopped thread look live. Growth has no such window.
-                            let pane_cwd = term
-                                .spawn_cwd
-                                .as_ref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default();
-                            let id = term
-                                .foreground_pid()
-                                .and_then(|p| crate::session::claude_session_of_pub(p, &pane_cwd))
-                                .or_else(|| {
-                                    term.assigned_chat.clone().filter(|c| {
-                                        crate::conv::transcript_len(c) > term.assigned_chat_len
-                                    })
-                                });
-                            if let Some(id) = id {
+                            if let Some(id) = Self::chat_of(term) {
                                 row["chat"] = serde_json::json!(id);
                             }
                         }
@@ -1320,49 +1238,32 @@ impl App {
                         "paneId": s.pane_id.to_string(),
                         "options": options,
                     });
-                } else if blocked {
+                } else if blocked && facts.is_none_or(|f| f.from != "conversation") {
+                    // A yes/no at a shell. An agent's question in prose wants words, not a y or an n.
                     row["blocked"] = serde_json::json!({
                         "prompt": prompt,
                         "paneId": s.pane_id.to_string(),
                     });
                 }
-                // The daemon-owned MAP summary (WorkspaceRow.summary) — the phone
-                // renders it directly, no per-row round-trip. Present only for a
-                // terminal that's been mapped; a doc keeps its gist in `why`.
+                // `facts` is the row; `summary` is the same line for a client that predates it.
                 if let Some(PaneContent::Terminal(t)) = self.panes.get(&s.pane_id).map(|p| &p.content) {
-                    if let Some(sum) = self.rover_summaries.get(t) {
-                        // The keyless MAP fills the cache with a deterministic
-                        // tier-0 line (provider sentinel "tier-0"). Flag it so the
-                        // phone shows it instantly AND escalates to Lovable; a
-                        // model-produced line carries its real provenance and no flag.
-                        row["summary"] = if sum.provider == "tier-0" {
-                            // A tier-0 line that FAILED to upgrade is not the same as one waiting
-                            // its turn, and the phone has no way to tell them apart on its own.
-                            // Naming the reason is what stops a deterministic line from reading as
-                            // a considered answer — the same honesty `mars ls` already applies to
-                            // a failed watch.
-                            match self.rover_map_failed.get(t) {
-                                Some((err, _)) => serde_json::json!({
-                                    "text": sum.text,
-                                    "computedBy": "",
-                                    "fallback": true,
-                                    "staleReason": err,
-                                    "ts": ts,
-                                }),
-                                None => serde_json::json!({
-                                    "text": sum.text,
-                                    "computedBy": "",
-                                    "fallback": true,
-                                    "ts": ts,
-                                }),
-                            }
-                        } else {
-                            serde_json::json!({
-                                "text": sum.text,
-                                "computedBy": sum.provider,
-                                "ts": ts,
-                            })
-                        };
+                    let text = match facts {
+                        Some(f) if !f.now.is_empty() => f.now.as_str(),
+                        Some(f) => f.title.as_str(),
+                        None => "At a prompt",
+                    };
+                    row["summary"] = serde_json::json!({ "text": text, "computedBy": "", "ts": ts });
+                    if let Some(f) = facts {
+                        row["facts"] = f.json();
+                        // An explanation travels beside the facts, never in their place.
+                        if f.state.is_some() {
+                            row["why"] = row["summary"]["text"].clone();
+                        }
+                    }
+                    if self.watches.get(t).is_some_and(|w| w.summ_inflight) {
+                        row["explain"] = serde_json::json!({ "text": "", "pending": true });
+                    } else if let Some((text, at)) = self.explained.get(t) {
+                        row["explain"] = serde_json::json!({ "text": text, "ts": at });
                     }
                 }
                 // ── PROVENANCE: every absence on this row says why it is absent ──────────────
@@ -1398,18 +1299,10 @@ impl App {
                     } else {
                         serde_json::json!({ "by": "none", "why": "no conversation bound to this pane" })
                     };
-                    let summary_prov = match row.get("summary") {
-                        None => serde_json::json!({ "by": "none", "why": "not mapped yet" }),
-                        Some(v) if v.get("fallback").and_then(|b| b.as_bool()).unwrap_or(false) => {
-                            match v.get("staleReason").and_then(|x| x.as_str()) {
-                                Some(err) => serde_json::json!({ "by": "deterministic", "from": "tier-0", "why": err }),
-                                None => serde_json::json!({ "by": "deterministic", "from": "tier-0" }),
-                            }
-                        }
-                        Some(v) => serde_json::json!({
-                            "by": "agent",
-                            "from": v.get("computedBy").and_then(|x| x.as_str()).unwrap_or("model"),
-                        }),
+                    let summary_prov = match facts {
+                        Some(f) => serde_json::json!({ "by": "deterministic", "from": f.from }),
+                        None if is_terminal => serde_json::json!({ "by": "none", "why": "at a prompt" }),
+                        None => serde_json::json!({ "by": "none", "why": "not a terminal" }),
                     };
                     row["provenance"] = serde_json::json!({
                         "cmd": cmd_prov,
@@ -1480,10 +1373,7 @@ impl App {
 
     /// The mission briefing as JSON — the seam's `Briefing`. Two sources, one
     /// shape: the reattach shift report (the desktop return ritual) when it
-    /// exists, else the live REDUCE briefing composed from the cached
-    /// per-workspace summaries (`rover_brief`) — so a normally-running session
-    /// pushes a populated `narrative` the phone renders directly. `None` when
-    /// neither exists yet (the phone keeps its last board).
+    /// exists, else one counted from the rows. `None` when there are no terminals.
     pub fn mobile_briefing_json(&self) -> Option<String> {
         if let Some(report) = self.shift_report.as_ref() {
             let rows: Vec<serde_json::Value> = report
@@ -1510,26 +1400,29 @@ impl App {
                 .to_string(),
             );
         }
-        // Live map-reduce briefing: no manifest rows (the phone's console renders
-        // the board), no away window (the captain isn't away). The narrative is
-        // the star; the phone prefers it over its own thinner ask.
-        let narrative = self.rover_brief.as_ref()?;
-        let mission = crate::worklog::load_mission(&self.session_label()).map(|(m, _)| m);
-        let mut frame = serde_json::json!({
-            "awaySecs": 0,
-            "mission": mission,
-            "narrative": narrative,
-            "rows": [],
-            "suggestion": serde_json::Value::Null,
-            "ts": crate::worklog::now_secs(),
+        let rows = self.bar_workspace_rows();
+        let lines = rows.iter().filter_map(|r| {
+            let crate::palette::ItemKind::Surface(s) = &r.kind else { return None };
+            let Some(PaneContent::Terminal(t)) = self.panes.get(&s.pane_id).map(|p| &p.content) else { return None };
+            let f = self.facts.get(t);
+            let name = f.map(|f| f.title.as_str()).filter(|t| !t.is_empty()).unwrap_or(&r.label);
+            Some((s.verdict, name, f.map(|f| f.now.as_str()).unwrap_or(&r.description)))
         });
-        // A deterministic placeholder narrative (host had no key) is flagged so the
-        // phone escalates it to Lovable over the board labels; a model-composed one
-        // omits the flag and renders as the real briefing.
-        if self.rover_brief_fallback {
-            frame["fallback"] = serde_json::json!(true);
+        let lines: Vec<_> = lines.collect();
+        if lines.is_empty() {
+            return None;
         }
-        Some(frame.to_string())
+        Some(
+            serde_json::json!({
+                "awaySecs": 0,
+                "mission": crate::worklog::load_mission(&self.session_label()).map(|(m, _)| m),
+                "narrative": crate::facts::brief(lines.into_iter()),
+                "rows": [],
+                "suggestion": serde_json::Value::Null,
+                "ts": crate::worklog::now_secs(),
+            })
+            .to_string(),
+        )
     }
 
     /// Name / why-snippet / age for one surface, from its pane + terminal + watch.
@@ -1562,12 +1455,17 @@ impl App {
             return (name, gist, 0);
         }
         let w = tid.and_then(|t| self.watches.get(&t));
+        let known = tid.and_then(|t| self.facts.get(&t));
         // Honest content: a summary earns its line only when it says something the
         // status doesn't. The LLM verdict when present; else the exit outcome, the
         // running command, or NOTHING for an idle prompt (never "working…").
         let cmd = w.and_then(|w| w.last_command.as_ref()).map(|c| c.trim().to_string());
         let why = if w.map(|w| w.summ_inflight).unwrap_or(false) {
             "summarizing…".to_string()
+        } else if let Some((text, _)) = tid.and_then(|t| self.explained.get(&t)).filter(|(_, at)| *at >= known.map_or(0, |f| f.ts)) {
+            text.clone()
+        } else if let Some(f) = known.filter(|f| f.state.is_some()) {
+            if f.now.is_empty() { f.title.clone() } else { f.now.clone() }
         } else if tid.map(|t| self.pane_stalled(t)).unwrap_or(false) {
             // Ahead of the watch verdict on purpose: that verdict was written when the
             // pane last spoke, so on a stalled pane it is by definition the stalest
@@ -1598,6 +1496,8 @@ impl App {
             .filter(|s| *s > 0)
             .map(|s| now.saturating_sub(s) * ms / 1000)
             .unwrap_or(0);
+        // How long ago the row's news happened, once something says when.
+        let age = known.filter(|f| f.ts > 0).map_or(age, |f| crate::worklog::now_secs().saturating_sub(f.ts));
         (name, why, age)
     }
 
@@ -5524,7 +5424,7 @@ impl App {
                     // manifest only writes down names a person chose, so it evaporated at the
                     // next reboot while a typed name survived. Same act, two outcomes, and no
                     // way to tell from the screen which kind of name you were looking at.
-                    self.auto_name_attempts.entry(id).or_default().settle();
+                    self.named_tabs.insert(id);
                 }
             }
             Action::SplitHorizontal    => self.split_horizontal(),
@@ -5690,7 +5590,7 @@ impl App {
     }
 
     fn open_denylist(&mut self) {
-        let Some(p) = crate::retrieval::denylist_path() else {
+        let Some(p) = crate::redact::denylist_path() else {
             self.status_msg = Some("no HOME — can't locate ~/.mars/denylist".into());
             return;
         };
@@ -6342,17 +6242,7 @@ impl App {
                 AgentEvent::AnswerDelta { text } => {
                     self.agent_partial.get_or_insert_with(String::new).push_str(&text);
                 }
-                AgentEvent::NameFailed { tab_id } => {
-                    self.bg_busy = false;
-                    let (tick, poll) = (self.frame_tick, self.tuning.poll_interval_ms);
-                    match tab_id {
-                        Some(id) => self.auto_name_attempts.entry(id).or_default().failed(tick, poll),
-                        None => self.session_name_attempt.failed(tick, poll),
-                    }
-                }
                 AgentEvent::AutoName { tab_id, name } => {
-                    self.bg_busy = false;
-                    self.auto_name_attempts.entry(tab_id).or_default().succeeded();
                     // RECOMMEND, never apply. Only offer it while the tab still wears its default
                     // numeric name — a user's own name is never second-guessed.
                     let default_named = self
@@ -6365,8 +6255,6 @@ impl App {
                     }
                 }
                 AgentEvent::SessionName { name } => {
-                    self.bg_busy = false;
-                    self.session_name_attempt.succeeded();
                     // Only while it still wears the name Mars gave it (user/explicit names win).
                     let numeric =
                         self.session_name.as_deref().is_some_and(crate::session::is_default_name);
@@ -6415,10 +6303,11 @@ impl App {
                     // shows it) and clear the in-flight + freshness guards. No notice
                     // side-effects — the user pulled it and is looking at it.
                     if let Some(w) = self.watches.get_mut(&term_id) {
-                        w.verdict = Some(text);
+                        w.verdict = Some(text.clone());
                         w.summ_inflight = false;
                         w.summ_output_tick = w.last_output_tick;
                     }
+                    self.explained.insert(term_id, (text, crate::worklog::now_secs()));
                     self.needs_redraw = true;
                 }
                 AgentEvent::WatchSummary { term_id, verdict } => {
@@ -6501,112 +6390,19 @@ impl App {
                         // the journal lean (verdict alone).
                         error_excerpt: failed.then_some(error_excerpt).flatten(),
                     });
-                    self.maybe_infer_mission(ts);
-                }
-                AgentEvent::Mission { text } => {
-                    self.bg_busy = false;
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    crate::worklog::save_mission(&self.session_label(), &text, ts);
-                }
-                AgentEvent::ShiftDelta { text } => {
-                    // The persona-voiced briefing streaming in. The first delta
-                    // replaces the deterministic template; the rest append —
-                    // typewriter-in for free (stateless render diffs each frame).
-                    if let Some(rep) = self.shift_report.as_mut() {
-                        if !rep.narrative_from_model {
-                            rep.narrative.clear();
-                            rep.narrative_from_model = true;
-                            // Anchor the typewriter clock to the first token, so the
-                            // prose reveals at a steady pace no matter how bursty the
-                            // network delivery is.
-                            rep.stream_started_at = Some(std::time::Instant::now());
-                        }
-                        rep.narrative.push_str(&text);
-                    }
-                }
-                AgentEvent::ShiftDone => {
-                    // The enrichment call finished. If the model produced tokens, log
-                    // the finalized briefing for continuity (the next return reports
-                    // progress against it). If it produced nothing — errored, timed
-                    // out, no key or tunnel reachable from the daemon — KEEP the
-                    // deterministic briefing: the mission board (clock, manifest,
-                    // greeting) IS the briefing, not a throwaway stub. Yanking it out
-                    // from under the user was the "it flashes then vanishes" bug —
-                    // and a detached daemon that can't reach the model hit it every
-                    // reattach. Just settle the streaming state so the final frame
-                    // renders stably. (Keyless sessions never fire the call; their
-                    // deterministic briefing already stands.)
-                    if let Some(rep) = self.shift_report.as_ref() {
-                        if rep.narrative_from_model {
-                            let ts = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            crate::worklog::log_briefing(
-                                &self.session_label(), &rep.narrative, &rep.facts, rep.away_secs, ts,
-                            );
-                        }
-                    }
-                    if let Some(rep) = self.shift_report.as_mut() {
-                        rep.narrative_streaming = false;
-                    }
-                    self.needs_redraw = true;
-                }
-                AgentEvent::Goals { goals } => {
-                    self.bg_busy = false;
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    crate::worklog::save_goals(&self.session_label(), &goals, ts);
-                }
-                AgentEvent::RoverSummary { term_id, text, provider } => {
-                    // Store against the tail hash it was computed from (captured at
-                    // fire time), so the incremental guard knows this pane is fresh.
-                    let hash = match self.rover_map_inflight.take() {
-                        Some((id, h)) if id == term_id => h,
-                        other => {
-                            self.rover_map_inflight = other; // a stray/duplicate — leave the gate
-                            hash_str(&self.terminal_tail(term_id, self.tuning.agent_scrollback_context))
-                        }
-                    };
-                    self.rover_summaries.insert(term_id, RoverSummary { text, tail_hash: hash, provider });
-                    self.rover_map_failed.remove(&term_id); // recovered — clear the back-off
-                    self.needs_redraw = true;
-                }
-                AgentEvent::RoverSummaryFailed { term_id, error } => {
-                    // Release the pane's slot so a later success is not confused for a stray, then
-                    // record the loss: the back-off reads the tick, the board reads the reason.
-                    if matches!(self.rover_map_inflight, Some((id, _)) if id == term_id) {
-                        self.rover_map_inflight = None;
-                    }
-                    let first = error.lines().next().unwrap_or("").trim();
-                    let first: String = first.chars().take(160).collect();
-                    self.rover_map_failed.insert(term_id, (first, self.frame_tick));
-                    self.needs_redraw = true;
-                }
-                AgentEvent::RoverBrief { text } => {
-                    self.rover_prev_brief = text.clone(); // continuity for the next reduce
-                    self.rover_brief = Some(text);
-                    self.rover_brief_fallback = false; // host-composed: the real briefing
-                    self.needs_redraw = true;
+                    self.note_mission(ts);
                 }
             }
         }
 
-        self.maybe_auto_name();
-        self.maybe_auto_name_session();
+        self.maybe_suggest_names();
         self.maybe_fire_watches();
         // Rover Mission Control (only while a phone is subscribed): the incremental
         // per-workspace MAP, then the REDUCE that composes the briefing from it.
         // After the higher-priority watch verdicts, so a phone glance never starves
         // the desktop's own supervision.
         self.maybe_sample_foreground();
-        self.maybe_rover_map();
-        self.maybe_rover_brief();
+        self.maybe_read_facts();
 
         // Timer-driven surfaces that animate without input: the agent spinner
         // (every frame while thinking) and the which-key panel (appears a few
@@ -6616,20 +6412,11 @@ impl App {
             self.needs_redraw = true;
         }
         // The Mission Briefing boots up on reattach: redraw while its ~0.5s
-        // reveal animation is running (or while its narrative streams). Both are
-        // self-terminating — once revealed and the stream is done, this goes
-        // quiet and no idle frames are sent.
+        // reveal animation is running, then goes quiet.
         if let Some(rep) = &self.shift_report {
             let animate = self.tuning.mission_briefing_animate == 1;
             let booting = animate && rep.shown_at.elapsed().as_millis() < crate::briefing::BOOT_TOTAL_MS;
-            // The typewriter can still be catching up to the received text after the
-            // stream itself has closed — keep redrawing until it lands the last char.
-            let ms = self.tuning.mission_briefing_type_ms.max(1) as u128;
-            let typing = animate
-                && rep.stream_started_at
-                    .map(|s| s.elapsed().as_millis() / ms < rep.narrative.chars().count() as u128)
-                    .unwrap_or(false);
-            if booting || typing || rep.narrative_streaming {
+            if booting {
                 self.needs_redraw = true;
             }
         }
@@ -6641,7 +6428,7 @@ impl App {
     /// agent features. Esc clears it like any other notice.
     pub fn notice_no_key(&mut self) {
         self.notices.push(Notice {
-            text: "No model yet — summaries and briefings are keyword guesses. Run `mars setup` to \
+            text: "No model yet — Mars can't answer questions or explain a pane. Run `mars setup` to \
                    choose Claude Code or Groq."
                 .into(),
             kind: NoticeKind::Info,
@@ -6706,100 +6493,18 @@ impl App {
         self.detach_snapshot = Some(Snapshot {
             dirty: self.buffers.values().filter(|b| b.modified).map(|b| b.name.clone()).collect(),
         });
-        // Capture what the user was working toward, so the reattach briefing can
-        // report progress against it. One low-tier call over the live panes +
-        // recent journal; best-effort (a remote detach may find the tunnel gone).
-        // Fire even if another background call is in flight — detach is the
-        // one-shot moment we most need to capture, and a concurrent watch summary
-        // must never cancel it. The daemon keeps ticking headless after the client
-        // leaves (session.rs), so the call completes and its Goals event is
-        // processed; the deterministic summary floor covers us if it still fails.
+        // What each conversation was asked for, for `mars ls` and the next return.
         if self.tuning.goal_tracking == 1 {
-            let cfg = agent::AgentConfig::from_env();
-            if cfg.is_configured() {
-                let evidence = self.goal_evidence();
-                if !evidence.trim().is_empty() {
-                    // Mark the summary in flight so `mars ls` shows "…summarizing…"
-                    // instead of a stale line until the fresh goals land.
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    crate::worklog::mark_summarizing(&self.session_label(), ts);
-                    self.bg_busy = true;
-                    agent::capture_goals(cfg, evidence, self.agent_tx.clone());
-                }
+            let goals: Vec<String> = self.facts.values().map(|f| f.ask.clone()).filter(|a| !a.is_empty()).take(5).collect();
+            if !goals.is_empty() {
+                crate::worklog::save_goals(&self.session_label(), &goals, crate::worklog::now_secs());
             }
         }
-    }
-
-    /// What happened in EVERY pane while away — the raw material for the
-    /// briefing. Not just watched panes: every terminal's recent tail (labeled
-    /// by tab, redacted) plus each editor pane's file, so the narrative can
-    /// summarize the whole workspace and surface anything that needs a decision.
-    /// `active` panes (output moved since the away window opened) are marked so
-    /// the model leads with them.
-    fn all_pane_activity(&self, from: u64) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        for tab in &self.tabs {
-            for pid in tab.layout.pane_ids() {
-                match self.panes.get(&pid).map(|p| &p.content) {
-                    Some(&PaneContent::Terminal(tid)) => {
-                        let tail = self.terminal_tail(tid, 40);
-                        if tail.trim().is_empty() {
-                            continue;
-                        }
-                        let moved = self
-                            .watches
-                            .get(&tid)
-                            .map(|w| w.last_output_tick >= from)
-                            .unwrap_or(false);
-                        let mark = if moved { " (active while you were away)" } else { "" };
-                        parts.push(format!(
-                            "PANE [{}]{mark}:\n{}",
-                            tab.name,
-                            crate::retrieval::redact(&tail)
-                        ));
-                    }
-                    Some(&PaneContent::Editor(bid)) => {
-                        if let Some(b) = self.buffers.get(&bid) {
-                            let dirty = if b.modified { " (unsaved edits)" } else { "" };
-                            parts.push(format!("EDITOR [{}]{dirty}", b.name));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        parts.join("\n\n")
-    }
-
-    /// Evidence for goal capture: the tail of each live terminal pane plus the
-    /// last few work-journal verdicts — what's in flight right now.
-    fn goal_evidence(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        for tab in &self.tabs {
-            for pid in tab.layout.pane_ids() {
-                if let Some(&PaneContent::Terminal(tid)) = self.panes.get(&pid).map(|p| &p.content) {
-                    let tail = self.terminal_tail(tid, 24);
-                    if !tail.trim().is_empty() {
-                        parts.push(format!("[{}]\n{}", tab.name, crate::retrieval::redact(&tail)));
-                    }
-                }
-            }
-        }
-        let recent = crate::worklog::recent(&self.session_label(), 5);
-        if !recent.is_empty() {
-            let lines: Vec<String> = recent.iter().map(|e| format!("- {}", e.verdict)).collect();
-            parts.push(format!("recent:\n{}", lines.join("\n")));
-        }
-        parts.join("\n\n")
+        self.note_mission(crate::worklog::now_secs());
     }
 
     /// Build the shift report (the save-state restore). Returns true when there
-    /// is something to show. Deterministic tier-0 rows render immediately;
-    /// ambiguous rows are marked settling and covered by ONE batched low-tier
-    /// call — the overlay frame is never blocked on a model.
+    /// is something to show. No model is asked.
     fn build_shift_report(&mut self, from: u64) -> bool {
         use crate::briefing::{self, ReportRow, Verdict};
         let now = self.frame_tick;
@@ -6875,7 +6580,7 @@ impl App {
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
-                    .map(crate::retrieval::redact)
+                    .map(crate::redact::redact)
                     .collect::<Vec<_>>()
                     .join("\n");
                 (!e.trim().is_empty()).then_some(e)
@@ -6939,10 +6644,7 @@ impl App {
             rows,
             suggestion: None,
             narrative: String::new(),
-            narrative_streaming: false,
-            narrative_from_model: false,
             facts: String::new(),
-            stream_started_at: None,
             shown_at: std::time::Instant::now(),
         };
         report.sort_rows();
@@ -6964,29 +6666,7 @@ impl App {
             })
             .collect::<Vec<_>>()
             .join(" · ");
-        // The plain-English briefing: start with the deterministic one-liner
-        // (instant, keyless-safe), then let the persona-voiced version stream in
-        // and replace it. Evidence is the sorted rows' facts.
         report.narrative = report.deterministic_narrative();
-        // The evidence the narrative summarizes: the deterministic verdicts (what
-        // concluded / needs you) AND the raw activity in every pane (so nothing
-        // that happened in an unwatched pane is missed — the "all quiet" bug).
-        let verdicts = report.rows.iter().map(|r| r.evidence()).collect::<Vec<_>>().join("\n");
-        let pane_activity = self.all_pane_activity(from);
-        let mut evidence = String::new();
-        if !verdicts.trim().is_empty() {
-            evidence.push_str(&format!("Verdicts (what concluded or needs you):\n{verdicts}\n\n"));
-        }
-        if !pane_activity.trim().is_empty() {
-            evidence.push_str(&format!("Everything on the panes right now:\n{pane_activity}\n\n"));
-        }
-        // The goals captured at detach: the briefing reports progress against
-        // them by comparing to what actually happened on the panes above.
-        let goals = crate::worklog::load_goals(&self.session_label());
-        if !goals.is_empty() {
-            let g = goals.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n");
-            evidence = format!("What they were working toward:\n{g}\n\n{evidence}");
-        }
         crate::llm_log::event(
             "shift_report_shown",
             serde_json::json!({
@@ -6995,33 +6675,10 @@ impl App {
                 "away_secs": report.away_secs,
             }),
         );
-        let away = crate::briefing::fmt_secs(report.away_secs);
-        // Continuity: what the LAST briefing said, so this one can note progress.
-        let prev = crate::worklog::load_last_briefing(&self.session_label())
-            .map(|p| format!("{}: {}", crate::worklog::ago(p.ts), p.facts))
-            .unwrap_or_default();
-        // Captured for the keyless log path (no ShiftDone will fire without a key).
-        let (det_narrative, facts, away_secs) =
-            (report.narrative.clone(), report.facts.clone(), report.away_secs);
+        crate::worklog::log_briefing(
+            &self.session_label(), &report.narrative, &report.facts, report.away_secs, crate::worklog::now_secs(),
+        );
         self.shift_report = Some(report);
-        // Fire the narrative AFTER the overlay exists, so the prose streams into
-        // a screen already on display — the frame is never blocked on the model.
-        let cfg = agent::AgentConfig::from_env();
-        if cfg.is_configured() {
-            self.bg_busy = true;
-            if let Some(rep) = self.shift_report.as_mut() {
-                rep.narrative_streaming = true; // template stays until the first delta
-            }
-            agent::shift_brief(cfg, away, mission.unwrap_or_default(), prev, evidence, self.agent_tx.clone());
-        } else {
-            // Keyless: log the deterministic briefing now, so continuity still
-            // threads across returns even without a model.
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            crate::worklog::log_briefing(&self.session_label(), &det_narrative, &facts, away_secs, ts);
-        }
         true
     }
 
@@ -7178,37 +6835,12 @@ impl App {
         self.session_name.clone().unwrap_or_else(|| "standalone".to_string())
     }
 
-    /// Debounced background mission inference: at most one per
-    /// `mission_refresh_secs`, only with enough journal signal, never while
-    /// another background task holds the gate.
-    fn maybe_infer_mission(&mut self, now: u64) {
-        let refresh = self.tuning.mission_refresh_secs;
-        if refresh == 0 || self.bg_busy {
-            return;
+    /// What this session is about: the title of the conversation that moved last.
+    fn note_mission(&self, now: u64) {
+        let latest = self.facts.values().filter(|f| f.from == "conversation" && !f.title.is_empty()).max_by_key(|f| f.ts);
+        if let Some(f) = latest {
+            crate::worklog::save_mission(&self.session_label(), &f.title, now);
         }
-        let session = self.session_label();
-        if let Some((_, as_of)) = crate::worklog::load_mission(&session) {
-            if now.saturating_sub(as_of) < refresh {
-                return;
-            }
-        }
-        let entries = crate::worklog::recent(&session, 15);
-        if entries.len() < 2 {
-            return;
-        }
-        let cfg = agent::AgentConfig::from_env();
-        if !cfg.is_configured() {
-            return;
-        }
-        let lines: Vec<String> = entries
-            .iter()
-            .map(|e| {
-                let mark = if e.failed { "✗" } else { "✓" };
-                format!("{} {} [{}] {}", mark, crate::worklog::ago(e.ts), e.tab, e.verdict)
-            })
-            .collect();
-        self.bg_busy = true;
-        agent::infer_mission(cfg, lines, self.agent_tx.clone());
     }
 
     /// Expand every pending notice into one digest turn in the ask panel and
@@ -7240,13 +6872,9 @@ impl App {
         }
     }
 
-    /// W6: summarize a watched terminal that just went quiet or exited. One global
-    /// in-flight gate (`bg_busy`); a foreground ask always preempts. Runs inside the
+    /// W6: say what became of a watched terminal that just went quiet or exited. Runs inside the
     /// daemon's `tick`, so it fires even while detached.
     fn maybe_fire_watches(&mut self) {
-        if self.bg_busy || self.agent_pending {
-            return;
-        }
         let quiet_ticks =
             self.tuning.watch_quiet_secs * 1000 / self.tuning.poll_interval_ms.max(1);
         let now = self.frame_tick;
@@ -7269,24 +6897,32 @@ impl App {
         if !candidate {
             return;
         }
-        // Remote box, tunnel down (you're detached): HOLD every trigger — don't
-        // consume it — so the verdict fires on reattach instead of being lost.
-        let cfg = agent::AgentConfig::from_env();
-        if cfg.provider == "broker" && !cfg.is_configured() {
-            return;
-        }
         // The oldest queued exit trigger wins; else the first quiet watched pane.
         let fire = if self.pending_watch.is_empty() {
             self.watches
                 .iter()
                 .find(|(id, w)| quiet_ready(id, w))
-                .map(|(id, _)| (*id, WatchReason::Quiet))
+                .map(|(id, _)| *id)
         } else {
-            Some(self.pending_watch.remove(0))
+            Some(self.pending_watch.remove(0).0)
         };
-        let Some((id, reason)) = fire else { return };
+        let Some(id) = fire else { return };
         if let Some(w) = self.watches.get_mut(&id) {
             w.triggered = true;
+        }
+        // The pane's own record settles it: a question, a failure, a finished reply. Quiet while
+        // the agent works is not news, and neither is a prompt with nothing to report.
+        if let Some(f) = self.facts.get(&id).filter(|f| {
+            f.state.is_some() && !(f.from == "shell" && f.state == Some(crate::facts::State::Working))
+        }) {
+            let news = f.from != "shell" || f.exit().is_some() || self.terms.get(&id).and_then(|t| t.ran()).is_some_and(|r| r.long());
+            if let Some(verdict) = f.verdict_line().filter(|_| news) {
+                if let Some(w) = self.watches.get_mut(&id) {
+                    w.fired_exit = f.exit();
+                }
+                let _ = self.agent_tx.send(agent::AgentEvent::WatchSummary { term_id: id, verdict });
+            }
+            return;
         }
         // Auto-watch stays silent on the boring shell lifecycle (idle prompt, a
         // clean user-initiated exit) — those aren't work, and summarizing them
@@ -7300,56 +6936,30 @@ impl App {
                 return;
             }
         }
-        if !cfg.is_configured() {
-            // No key at all (not broker): the trigger is consumed, but tier-0
-            // triage still owes the user a deterministic verdict — a keyless
-            // mars watches with exit codes and heuristics instead of a model.
-            let tail = self.terminal_tail(id, self.tuning.agent_scrollback_context);
-            let (exited, exit) = self
-                .terms
-                .get_mut(&id)
-                .map(|t| (t.exited, t.exited.then(|| t.exit_code()).flatten()))
-                .unwrap_or((true, None));
-            let tri = crate::briefing::triage(&tail, exit, !exited);
-            let prefix = match tri.verdict {
-                crate::briefing::Verdict::Failed => "failed",
-                crate::briefing::Verdict::Blocked => "blocked",
-                _ => "done",
-            };
-            if let Some(w) = self.watches.get_mut(&id) {
-                w.fired_exit = exit;
-            }
-            let _ = self.agent_tx.send(agent::AgentEvent::WatchSummary {
-                term_id: id,
-                verdict: format!("{prefix}: {}", tri.text),
-            });
-            return;
-        }
         let tail = self.terminal_tail(id, self.tuning.agent_scrollback_context);
-        // Stash the deterministic outcome evidence for the journal now, while
-        // the pane state is in hand: the redacted last lines of the tail and,
-        // on exit, the shell's exit code (the verdict arrives async later).
-        let excerpt: String = tail
-            .lines()
-            .rev()
-            .take(5)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(crate::retrieval::redact)
-            .collect::<Vec<_>>()
-            .join("\n");
-        let excerpt = excerpt.chars().take(400).collect::<String>();
-        let exit = match reason {
-            WatchReason::Exit => self.terms.get_mut(&id).and_then(|t| t.exit_code()),
-            WatchReason::Quiet => None,
+        let (exited, exit) = self
+            .terms
+            .get_mut(&id)
+            .map(|t| (t.exited, t.exited.then(|| t.exit_code()).flatten()))
+            .unwrap_or((true, None));
+        let tri = crate::briefing::triage(&tail, exit, !exited);
+        let prefix = match tri.verdict {
+            crate::briefing::Verdict::Failed => "failed",
+            crate::briefing::Verdict::Blocked => "blocked",
+            _ => "done",
         };
+        // The redacted last lines, as evidence for the journal.
+        let lines: Vec<&str> = tail.lines().collect();
+        let excerpt: String =
+            crate::redact::redact(&lines[lines.len().saturating_sub(5)..].join("\n")).chars().take(400).collect();
         if let Some(w) = self.watches.get_mut(&id) {
             w.fired_excerpt = (!excerpt.trim().is_empty()).then_some(excerpt);
             w.fired_exit = exit;
         }
-        self.bg_busy = true;
-        agent::watch_summary(cfg, id, reason, tail, exit, self.tuning.watch_quiet_secs, self.agent_tx.clone());
+        let _ = self.agent_tx.send(agent::AgentEvent::WatchSummary {
+            term_id: id,
+            verdict: format!("{prefix}: {}", tri.text),
+        });
     }
 
     /// The TermId of each board workspace that is a terminal, in board order —
@@ -7414,211 +7024,89 @@ impl App {
         }
     }
 
-    /// Rover MAP (daemon-side, incremental): (re)summarize the ONE workspace
-    /// whose raw tail changed since its cached summary; leave the rest cached.
-    /// One LLM call per fire, throttled, gated on `bg_busy` — so it never hammers
-    /// the model and idle workspaces are never re-summarized. Keyless hosts fill
-    /// the cache deterministically (tier-0 triage), no tokens spent.
-    ///
-    /// The two passes answer to different gates. PASS 1 costs nothing and runs for any READER,
-    /// so the manager's snapshot of an unwatched session still says what its panes are doing.
-    /// PASS 2 spends a token budget and so waits for ATTENTION — a phone actually glancing.
-    fn maybe_rover_map(&mut self) {
-        if !self.board_has_reader {
+    /// Read what every pane is doing. Costs no tokens and no `ps`: a process-group lookup, a small
+    /// status file, and whatever the transcript gained since the last look.
+    pub fn maybe_read_facts(&mut self) {
+        if !self.board_has_reader && !self.client_attached {
             return;
         }
-        // Cold start (nothing mapped yet) fires promptly for a snappy first board;
-        // once the cache is warm, throttle to one changed pane per interval.
-        if !self.rover_summaries.is_empty() {
-            let ticks = (self.enrich_secs(self.tuning.rover_map_min_secs) * 1000
-                / self.tuning.poll_interval_ms.max(1))
-            .max(1);
-            if self.frame_tick % ticks != 0 {
-                return;
+        let ticks = (self.tuning.rover_map_min_secs * 1000 / self.tuning.poll_interval_ms.max(1)).max(1);
+        if self.frame_tick % ticks != 0 && !self.facts.is_empty() {
+            return;
+        }
+        let ids: Vec<TermId> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.hidden)
+            .flat_map(|t| t.layout.pane_ids())
+            .filter_map(|p| match self.panes.get(&p).map(|p| &p.content) {
+                Some(PaneContent::Terminal(t)) => Some(*t),
+                _ => None,
+            })
+            .collect();
+        self.facts.retain(|id, _| ids.contains(id));
+        self.conversations.retain(|id, _| ids.contains(id));
+        self.explained.retain(|id, _| ids.contains(id));
+        for id in ids {
+            let read = self.read_facts(id);
+            if self.facts.get(&id) != read.as_ref() {
+                self.needs_redraw = true;
+                match read {
+                    Some(f) => self.facts.insert(id, f),
+                    None => self.facts.remove(&id),
+                };
             }
         }
-        // PASS 1 (free, always): every stale pane gets the deterministic tier-0 line NOW, so the
-        // phone's board is fully populated the moment it renders instead of filling in one
-        // model call at a time. Costs no tokens; the model's wording replaces it in pass 2.
-        //
-        // Ahead of every model gate below, deliberately. "Always" used to be untrue three ways —
-        // no phone, a busy background call, or a broker whose tunnel was down each skipped the
-        // free pass along with the paid one, and a host that can't reach a model is exactly the
-        // host that most needs the deterministic line.
-        for id in self.rover_terminal_surfaces() {
-            let tail = self.terminal_tail(id, self.tuning.agent_scrollback_context);
-            if tail.trim().is_empty() {
-                continue;
-            }
-            let hash = hash_str(&tail);
-            if self.rover_summaries.get(&id).map(|s| s.tail_hash == hash).unwrap_or(false) {
-                continue; // already summarised for this exact tail (tier-0 or model)
-            }
-            let exited = self.terms.get(&id).map(|t| t.exited).unwrap_or(false);
-            let exit = self.terms.get(&id).and_then(|t| t.exit_code());
-            let tri = crate::briefing::triage(&tail, exit, !exited);
-            self.rover_summaries.insert(id, RoverSummary {
-                text: tri.text,
-                tail_hash: hash,
-                provider: "tier-0".into(),
+    }
+
+    fn read_facts(&mut self, id: TermId) -> Option<crate::facts::Facts> {
+        use crate::facts::{self, State};
+        let term = self.terms.get(&id)?;
+        if term.exited {
+            return None; // its exit code already says how it ended
+        }
+        let Some(pid) = term.foreground_pid() else {
+            return term.ran().filter(|r| r.ended.is_some()).map(|r| r.facts(""));
+        };
+        let tail = self.terminal_tail(id, 24);
+        let line = facts::last_line(&tail);
+        let program = self.fg_commands.get(&id).map(String::as_str).unwrap_or("");
+        let status = crate::session::claude_status(pid);
+        if status.is_none() && program != "claude" {
+            return Some(match term.ran().filter(|r| r.ended.is_none()) {
+                Some(mut r) => {
+                    if r.command.is_empty() {
+                        r.command = program.into();
+                    }
+                    r.facts(line)
+                }
+                None => facts::from_screen(program, line, ""),
             });
         }
-        // Everything below spends tokens, so it answers to ATTENTION rather than readership: an
-        // unwatched session gets the tier-0 board and stops there.
-        if !self.rover_active || self.bg_busy || self.agent_pending {
-            return;
-        }
-        let cfg = agent::AgentConfig::from_env();
-        // Remote box with the tunnel down: don't spend the trigger — try again once
-        // the broker is reachable (mirrors maybe_fire_watches).
-        if cfg.provider == "broker" && !cfg.is_configured() {
-            return;
-        }
-        if !cfg.is_configured() {
-            return; // keyless host: tier-0 IS the answer
-        }
-        // PASS 2 (keyed): upgrade ONE tier-0 line to the model's, then stop — `bg_busy`
-        // serializes the rest across subsequent ticks.
-        for id in self.rover_terminal_surfaces() {
-            let stale = self
-                .rover_summaries
-                .get(&id)
-                .map(|s| s.provider == "tier-0")
-                .unwrap_or(false);
-            if !stale {
-                continue;
-            }
-            // BACK OFF after a loss. "Still tier-0" was the only condition, so an unreachable
-            // endpoint was retried on every eligible tick forever — measured at 16,552 failed
-            // calls across two days. Wait an order of magnitude longer than the normal interval
-            // before trying that pane again; a success clears this immediately, so a recovered
-            // network costs one interval, not a restart.
-            if let Some((_, at)) = self.rover_map_failed.get(&id) {
-                let backoff = (self.tuning.rover_map_min_secs * 10 * 1000
-                    / self.tuning.poll_interval_ms.max(1))
-                .max(1);
-                if self.frame_tick.saturating_sub(*at) < backoff {
-                    continue;
-                }
-            }
-            let tail = self.terminal_tail(id, self.tuning.agent_scrollback_context);
-            if tail.trim().is_empty() {
-                continue;
-            }
-            self.rover_map_inflight = Some((id, hash_str(&tail)));
-            self.bg_busy = true;
-            agent::rover_summarize(cfg, id, tail, self.agent_tx.clone());
-            return;
-        }
-    }
-
-    /// Rover REDUCE (daemon-side): compose the mission briefing as a synthesis
-    /// over the cached per-workspace summaries — re-run ONLY when a summary,
-    /// verdict, or the mission changed (the `rover_brief_sig` guard), never every
-    /// tick. Keyless hosts get the deterministic placeholder instead.
-    ///
-    /// Runs for any READER. An unwatched session takes the deterministic path rather than no
-    /// path at all: the manager snapshots it either way, and a briefing built from tier-0
-    /// verdicts is the difference between "terminal 1 stalled 4h40m" and a briefing that can
-    /// name what is stalled.
-    fn maybe_rover_brief(&mut self) {
-        if !self.board_has_reader {
-            return;
-        }
-        // A WATCHED session waits for a free background slot instead of settling for the
-        // placeholder — the model briefing is the one it is going to get, and claiming the
-        // signature below on a transient busy tick would freeze the placeholder in place until
-        // the board's content changed again.
-        if self.rover_active && (self.bg_busy || self.agent_pending) {
-            return;
-        }
-        // Cold start (no briefing yet) fires promptly; once one exists, throttle.
-        if self.rover_brief.is_some() {
-            let ticks = (self.enrich_secs(self.tuning.rover_brief_min_secs) * 1000
-                / self.tuning.poll_interval_ms.max(1))
-            .max(1);
-            if self.frame_tick % ticks != 0 {
-                return;
+        let menu = crate::briefing::menu_of(&tail).map(|m| m.question);
+        let chat = Self::chat_of(term);
+        if self.conversations.get(&id).map(|c| &c.chat) != chat.as_ref() {
+            self.conversations.remove(&id);
+            if let Some(c) = chat.as_deref().and_then(facts::Conversation::open) {
+                self.conversations.insert(id, c);
             }
         }
-        let mission = crate::worklog::load_mission(&self.session_label()).map(|(m, _)| m).unwrap_or_default();
-        let Some(summaries) = self.rover_summaries_block() else { return };
-        let sig = hash_str(&format!("{mission}\n{summaries}"));
-        if sig == self.rover_brief_sig && self.rover_brief.is_some() {
-            return; // nothing changed since the last briefing
-        }
-        let cfg = agent::AgentConfig::from_env();
-        // Only a watched session holds out for the broker: unwatched, we were never going to
-        // call the model anyway, so waiting for the tunnel would just withhold the free briefing.
-        if self.rover_active && cfg.provider == "broker" && !cfg.is_configured() {
-            return;
-        }
-        self.rover_brief_sig = sig; // claim the signature before firing so we don't double-fire
-        if !self.rover_active || !cfg.is_configured() {
-            // Keyless, or nobody glancing: the deterministic placeholder briefing, pushed as-is
-            // but FLAGGED as a fallback candidate — the phone escalates it to Lovable
-            // (rather than treating it as the real briefing) while showing it now.
-            let det = self.rover_deterministic_brief();
-            self.rover_prev_brief = det.clone();
-            self.rover_brief = Some(det);
-            self.rover_brief_fallback = true;
-            self.needs_redraw = true;
-            return;
-        }
-        self.bg_busy = true;
-        agent::rover_brief(cfg, summaries, mission, self.rover_prev_brief.clone(), self.rover_greeting.clone(), self.agent_tx.clone());
-    }
-
-    /// The reduce input: one line per workspace — name, verdict, and its cached
-    /// MAP summary (falling back to the board's tier-0 `why` for a pane not yet
-    /// mapped, or a document's gist). `None` when the board has no content.
-    fn rover_summaries_block(&self) -> Option<String> {
-        let mut lines = Vec::new();
-        for r in self.bar_workspace_rows() {
-            let crate::palette::ItemKind::Surface(s) = &r.kind else { continue };
-            let verdict = s.verdict.label();
-            let summary = match self.panes.get(&s.pane_id).map(|p| &p.content) {
-                Some(PaneContent::Terminal(t)) => self.rover_summaries.get(t).map(|x| x.text.clone()),
-                _ => None,
+        if let Some(c) = self.conversations.get_mut(&id) {
+            if c.refresh().is_ok() {
+                return Some(c.facts(status.as_deref(), menu.as_deref()));
             }
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| r.description.clone());
-            lines.push(format!("- {} [{}]: {}", r.label, verdict, summary.trim()));
         }
-        (!lines.is_empty()).then(|| lines.join("\n"))
-    }
-
-    /// Keyless live briefing: plain English from the board's verdict counts —
-    /// never blocked on a model, never wrong (the placeholder the reduce would
-    /// otherwise author).
-    fn rover_deterministic_brief(&self) -> String {
-        use crate::briefing::Verdict;
-        let rows = self.bar_workspace_rows();
-        let count = |v: Verdict| {
-            rows.iter()
-                .filter(|r| matches!(&r.kind, crate::palette::ItemKind::Surface(s) if s.verdict == v))
-                .count()
+        // Say what is missing, and show the screen. Never guess.
+        let why = match chat {
+            Some(_) => "Nothing asked yet",
+            None => "Can't tell which conversation this is",
         };
-        let (failed, blocked, done, running) =
-            (count(Verdict::Failed), count(Verdict::Blocked), count(Verdict::Done), count(Verdict::Running));
-        let mut parts = Vec::new();
-        if failed > 0 {
-            parts.push(format!("{failed} failed"));
+        let mut f = facts::from_screen("claude", if chat.is_some() { "" } else { line }, why);
+        if let Some(q) = menu {
+            f.state = Some(State::Waiting);
+            f.now = q;
         }
-        if blocked > 0 {
-            parts.push(format!("{blocked} waiting on you"));
-        }
-        if running > 0 {
-            parts.push(format!("{running} still running"));
-        }
-        if done > 0 {
-            parts.push(format!("{done} finished clean"));
-        }
-        if parts.is_empty() {
-            "The board is quiet — nothing running, nothing waiting on you.".to_string()
-        } else {
-            format!("On the board: {}.", parts.join(", "))
-        }
+        Some(f)
     }
 
     /// Workspaces-panel `s`: pull an on-demand summary for the highlighted surface.
@@ -7668,6 +7156,13 @@ impl App {
         agent::summarize_surface(cfg, tid, tail, self.agent_tx.clone());
     }
 
+    /// Explain one pane, because someone asked to: the only automatic-looking line a model writes.
+    pub(crate) fn explain_pane(&mut self, pane: PaneId) {
+        if let Some(PaneContent::Terminal(t)) = self.panes.get(&pane).map(|p| &p.content) {
+            self.request_summary(*t);
+        }
+    }
+
     /// The last `lines` of a terminal pane's visible screen, for a watch summary.
     fn terminal_tail(&self, id: TermId, lines: usize) -> String {
         let Some(t) = self.terms.get(&id) else { return String::new() };
@@ -7691,77 +7186,51 @@ impl App {
         String::new()
     }
 
-    /// One-shot AI naming of a still-numeric session (numbered → AI → explicit).
-    fn maybe_auto_name_session(&mut self) {
-        if self.tuning.auto_name_secs == 0 || !self.session_name_attempt.ready(self.frame_tick) {
-            return;
-        }
-        let numeric = self.session_name.as_deref().is_some_and(crate::session::is_default_name);
-        if !numeric {
-            self.session_name_attempt.settle(); // explicitly named already
-            return;
-        }
-        // Give it a little longer than tab-naming so there's real activity.
-        let ticks = (self.tuning.auto_name_secs * 2 * 1000 / self.tuning.poll_interval_ms.max(1)).max(1);
-        if self.frame_tick % ticks != 0 || self.bg_busy {
-            return;
-        }
-        let cfg = agent::AgentConfig::from_env();
-        if !cfg.is_configured() {
-            crate::llm_log::skipped("name_session", "not_configured");
-            return;
-        }
-        // Dispatched, not settled: the outcome decides whether this retries.
-        self.session_name_attempt.dispatch(self.frame_tick, self.tuning.poll_interval_ms);
-        self.bg_busy = true;
-        agent::name_session(cfg, self.screen_context(), self.agent_tx.clone());
+    /// A name read off what the panes already are: a conversation's own title (tabs only, since a
+    /// session outlives any one conversation), else the folder a terminal started in, else an open
+    /// file's name. `None` when none says anything.
+    fn derived_name(&self, panes: &[PaneId], titles: bool) -> Option<String> {
+        let home = crate::sys::paths::home_dir();
+        panes
+            .iter()
+            .find_map(|pid| match &self.panes.get(pid)?.content {
+                PaneContent::Terminal(t) => {
+                    let talk = self.facts.get(t).filter(|f| titles && f.from == "conversation");
+                    let title = talk.map(|f| f.title.clone()).filter(|t| !t.is_empty());
+                    title.or_else(|| {
+                        let cwd = self.terms.get(t)?.spawn_cwd.as_ref().filter(|c| Some(*c) != home.as_ref())?;
+                        Some(cwd.file_name()?.to_string_lossy().into_owned())
+                    })
+                }
+                PaneContent::Editor(b) => {
+                    Some(self.buffers.get(b)?.path.as_ref()?.file_stem()?.to_string_lossy().into_owned())
+                }
+            })
+            .map(|n| agent::kebab(&n))
+            .filter(|n| !n.is_empty())
     }
 
-    /// With an agent configured, quietly name the active tab once it has
-    /// content and is still called "1"/"2"/…. Manual renames opt a tab out.
-    fn maybe_auto_name(&mut self) {
+    /// Suggest names for a tab and a session still wearing the ones Mars gave them.
+    fn maybe_suggest_names(&mut self) {
         let secs = self.tuning.auto_name_secs;
-        if secs == 0 || self.bg_busy {
+        if secs == 0 || self.frame_tick % (secs * 1000 / self.tuning.poll_interval_ms.max(1)).max(1) != 0 {
             return;
         }
-        let ticks = (secs * 1000 / self.tuning.poll_interval_ms.max(1)).max(1);
-        if self.frame_tick % ticks != 0 {
-            return;
-        }
-        let tab = self.tab();
-        let (tab_id, default_named) =
-            (tab.id, tab.name.chars().all(|c| c.is_ascii_digit()));
-        if !default_named {
-            return;
-        }
-        if !self.auto_name_attempts.entry(tab_id).or_default().ready(self.frame_tick) {
-            return;
-        }
-        // Only bother once there's something to name.
-        let has_content = self.tab().layout.pane_ids().iter().any(|pid| {
-            match self.panes.get(pid).map(|p| &p.content) {
-                Some(PaneContent::Editor(b)) => {
-                    self.buffers.get(b).map(|b| b.rope.len_chars() > 40).unwrap_or(false)
-                }
-                Some(PaneContent::Terminal(_)) => true,
-                None => false,
+        if self.session_name_suggestion.is_none() && self.session_name.as_deref().is_some_and(crate::session::is_default_name) {
+            let all: Vec<PaneId> = self.tabs.iter().filter(|t| !t.hidden).flat_map(|t| t.layout.pane_ids()).collect();
+            if let Some(name) = self.derived_name(&all, false) {
+                let _ = self.agent_tx.send(agent::AgentEvent::SessionName { name });
             }
-        });
-        if !has_content {
-            return;
         }
-        let cfg = agent::AgentConfig::from_env();
-        if !cfg.is_configured() {
-            crate::llm_log::skipped("auto_name", "not_configured");
-            return;
+        let tab_id = self.tab().id;
+        if !self.tab_name_suggestion.contains_key(&tab_id) && !self.named_tabs.contains(&tab_id) && self.tab().name.chars().all(|c| c.is_ascii_digit()) {
+            let mut panes = self.tab().layout.pane_ids();
+            let focused = self.focused_pane_id();
+            panes.sort_by_key(|p| *p != focused);
+            if let Some(name) = self.derived_name(&panes, true) {
+                let _ = self.agent_tx.send(agent::AgentEvent::AutoName { tab_id, name });
+            }
         }
-        let poll = self.tuning.poll_interval_ms;
-        let tick = self.frame_tick;
-        if let Some(a) = self.auto_name_attempts.get_mut(&tab_id) {
-            a.dispatch(tick, poll);
-        }
-        self.bg_busy = true;
-        agent::auto_name(cfg, tab_id, self.screen_context(), self.agent_tx.clone());
     }
 
     /// Apply one source-agnostic input event.

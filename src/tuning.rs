@@ -165,11 +165,9 @@ pub struct Tuning {
     pub memory_cwd_boost: f64,
     pub memory_recency_boost: f64,
     pub memory_recency_halflife_days: f64,
-    pub mission_refresh_secs: u64,
     pub worklog_max_lines: u64,
     pub mission_briefing: u64,
     pub mission_briefing_animate: u64,
-    pub mission_briefing_type_ms: u64,
     pub mission_briefing_prose_rows: u64,
     pub auto_watch: u64,
     pub watch_min_active_secs: u64,
@@ -210,10 +208,6 @@ pub struct Tuning {
     /// process-per-pane-per-interval cost and must not be read per board push — the push
     /// cadence is far faster than anything a running command changes at.
     pub foreground_sample_secs: u64,
-    /// Minimum seconds between Rover REDUCE calls (the mission briefing composed
-    /// from the summaries). It only re-runs when a summary/verdict actually
-    /// changed; this bounds how often a burst of map updates re-briefs.
-    pub rover_brief_min_secs: u64,
     /// The resolved color palette (theme + per-token knob overrides). Read by the
     /// render layer; the `theme_*`/`selection_bg`/… knobs above are its override
     /// surface, not read directly by `ui.rs`.
@@ -292,11 +286,9 @@ impl Default for Tuning {
             memory_cwd_boost: 0.25,
             memory_recency_boost: 0.15,
             memory_recency_halflife_days: 14.0,
-            mission_refresh_secs: 600,
             worklog_max_lines: 4000,
             mission_briefing: 2,
             mission_briefing_animate: 1,
-            mission_briefing_type_ms: 13,
             mission_briefing_prose_rows: 13,
             auto_watch: 1,
             watch_min_active_secs: 10,
@@ -316,7 +308,6 @@ impl Default for Tuning {
             restore_hold_secs: 300,
             rover_map_min_secs: 1,
             foreground_sample_secs: 4,
-            rover_brief_min_secs: 12,
             palette: Palette::mission_control(),
         }
     }
@@ -574,9 +565,6 @@ fn default_knobs() -> Vec<(&'static str, Knob)> {
         ("memory_recency_halflife_days", knob(json!(d.memory_recency_halflife_days),
             "Days for the recency boost to halve. Smaller = the agent prefers this \
              week's habits; larger = long memory.")),
-        ("mission_refresh_secs", knob(json!(d.mission_refresh_secs),
-            "How often (at most) the agent re-infers your one-line mission from the \
-             work journal of watch verdicts; shown by `mars ls`. 0 disables.")),
         ("worklog_max_lines", knob(json!(d.worklog_max_lines),
             "Work-journal size bound (~/.mars/worklog.jsonl): past twice this many \
              lines it is compacted to the newest this-many at startup. 0 = never.")),
@@ -587,9 +575,6 @@ fn default_knobs() -> Vec<(&'static str, Knob)> {
         ("mission_briefing_animate", knob(json!(d.mission_briefing_animate),
             "1 = the Mission Briefing boots up on reattach (elements reveal in ~0.4s, \
              failures first); 0 = it appears instantly (thin SSH links, reduced motion).")),
-        ("mission_briefing_type_ms", knob(json!(d.mission_briefing_type_ms),
-            "Milliseconds per character as the briefing prose types itself in behind a \
-             cursor (animate=1 only). Higher is slower; e.g. 13 ≈ 75 chars/sec.")),
         ("mission_briefing_prose_rows", knob(json!(d.mission_briefing_prose_rows),
             "Rows reserved for the briefing prose so the layout is a fixed vessel the \
              text fills top-down — the manifest below never shifts as prose streams. \
@@ -668,10 +653,6 @@ fn default_knobs() -> Vec<(&'static str, Knob)> {
              (used to label agent panes on the phone). Each sample spawns `ps` per \
              pane, so lowering this costs processes; raising it only delays how fast a \
              pane's label catches up. Only sampled while a phone is subscribed.")),
-        ("rover_brief_min_secs", knob(json!(d.rover_brief_min_secs),
-            "Minimum seconds between Rover mission-briefing (REDUCE) calls, which \
-             compose the briefing from the cached summaries. Re-runs only when a \
-             summary or verdict changed. Only fires while a phone is subscribed.")),
     ]
 }
 
@@ -813,15 +794,12 @@ pub fn load() -> Tuning {
         t.memory_recency_boost = get_f64(&map, "memory_recency_boost", t.memory_recency_boost);
         t.memory_recency_halflife_days =
             get_f64(&map, "memory_recency_halflife_days", t.memory_recency_halflife_days);
-        t.mission_refresh_secs = get_u64(&map, "mission_refresh_secs", t.mission_refresh_secs);
         t.worklog_max_lines = get_u64(&map, "worklog_max_lines", t.worklog_max_lines);
         // Renamed from `shift_report`; honor the old key if a config predates it.
         t.mission_briefing =
             get_u64(&map, "mission_briefing", get_u64(&map, "shift_report", t.mission_briefing));
         t.mission_briefing_animate =
             get_u64(&map, "mission_briefing_animate", t.mission_briefing_animate);
-        t.mission_briefing_type_ms =
-            get_u64(&map, "mission_briefing_type_ms", t.mission_briefing_type_ms);
         t.mission_briefing_prose_rows =
             get_u64(&map, "mission_briefing_prose_rows", t.mission_briefing_prose_rows);
         t.auto_watch = get_u64(&map, "auto_watch", t.auto_watch);
@@ -847,7 +825,6 @@ pub fn load() -> Tuning {
         t.terminal_line_log_bytes =
             get_u64(&map, "terminal_line_log_bytes", t.terminal_line_log_bytes as u64).max(64 * 1024) as usize;
         t.rover_map_min_secs = get_u64(&map, "rover_map_min_secs", t.rover_map_min_secs).max(1);
-        t.rover_brief_min_secs = get_u64(&map, "rover_brief_min_secs", t.rover_brief_min_secs).max(1);
         t.foreground_sample_secs = get_u64(&map, "foreground_sample_secs", t.foreground_sample_secs).max(1);
         if let Some(list) = map.get("project_ignore").and_then(|e| e.value.as_array()) {
             let dirs: Vec<String> =

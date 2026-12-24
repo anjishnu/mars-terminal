@@ -1,0 +1,29 @@
+# Written by Mars, for the shells it opens. It reports each command and how it ended, so a pane can
+# say "npm run deploy failed" instead of guessing from the screen. Your own files are not changed.
+[ -f ~/.bashrc ] && . ~/.bashrc
+
+__mars_prompt() {
+  local code=$? entry n text
+  entry=$(HISTTIMEFORMAT= builtin history 1)
+  entry=${entry#"${entry%%[![:space:]]*}"}
+  n=${entry%%[!0-9]*}
+  # A line kept out of history (a leading space) leaves the number alone. Its text is not reported.
+  if [ -n "$__mars_n" ] && [ "$n" != "$__mars_n" ]; then
+    [ -n "$__mars_ps0" ] || __mars_ran=1
+    text=${entry#"$n"}
+    text=${text#"${text%%[![:space:]*]*}"}
+    text=${text//[[:cntrl:]]/ }
+    [ "$__mars_ran" = 1 ] && printf '\033]633;E;%s\007' "${text:0:400}"
+  fi
+  [ "$__mars_ran" = 1 ] && printf '\033]133;D;%s\007' "$code"
+  __mars_ran=0
+  __mars_n=${n:-0}
+  return $code
+}
+__mars_ran=0 __mars_n= __mars_ps0=
+# Only bash 4.4 and later can say when a command starts. Before that, only how it ended.
+if [ "${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}" -ge 44 ]; then
+  __mars_ps0=1
+  PS0='${__mars_ps0:$((__mars_ran=1,1))}\e]133;C\a'"$PS0"
+fi
+PROMPT_COMMAND="__mars_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}"

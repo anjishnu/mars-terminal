@@ -189,12 +189,9 @@ fn one_line(s: &str, max: usize) -> String {
     clean(&collapsed, max)
 }
 
-/// Seconds out of an ISO-8601 stamp, without a date library.
-///
-/// Only ever subtracted from another stamp minutes away, so days and leap seconds do not arise —
-/// and a stamp we cannot read yields `None`, which renders as no duration rather than as a wrong
-/// one.
-fn epoch_secs(iso: &str) -> Option<u64> {
+/// Unix seconds out of a UTC ISO-8601 stamp, without a date library. A stamp we cannot read yields
+/// `None`, which renders as no time rather than as a wrong one.
+pub(crate) fn epoch_secs(iso: &str) -> Option<u64> {
     // 2026-08-12T20:50:21.106Z
     let (date, rest) = iso.split_once('T')?;
     let mut d = date.split('-');
@@ -206,9 +203,10 @@ fn epoch_secs(iso: &str) -> Option<u64> {
     let mut t = rest.trim_end_matches('Z').split(':');
     let (h, mi): (u64, u64) = (t.next()?.parse().ok()?, t.next()?.parse().ok()?);
     let se: u64 = t.next()?.split('.').next()?.parse().ok()?;
-    // Days since an arbitrary epoch — only differences are ever used.
-    let days = y * 365 + y / 4 + mo * 31 + da;
-    Some(((days * 24 + h) * 60 + mi) * 60 + se)
+    // Years counted from March, so a leap day is the last of its year.
+    let (y, m) = if mo > 2 { (y, mo - 3) } else { (y.checked_sub(1)?, mo + 9) };
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + da.checked_sub(1)?;
+    Some((days.checked_sub(719_468)? * 24 + h) * 3600 + mi * 60 + se)
 }
 
 /// Bounded, because a written file can be a megabyte and this crosses to a phone.
@@ -271,7 +269,7 @@ fn result_text(content: &Value) -> String {
 }
 
 /// Claude Code wraps some turns in machinery the human never typed.
-fn is_machinery(text: &str) -> bool {
+pub(crate) fn is_machinery(text: &str) -> bool {
     let t = text.trim_start();
     // `<system-reminder>` is the one that actually cost us. Claude Code files harness injections —
     // session-name hints, tool nudges, memory recalls — as ordinary `user` messages, so they reach
@@ -315,7 +313,7 @@ fn between<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
 }
 
 /// A person's message with the harness's appended notes taken off.
-fn without_reminders(text: &str) -> String {
+pub(crate) fn without_reminders(text: &str) -> String {
     let mut out = text.to_string();
     while let (Some(a), Some(b)) = (out.find("<system-reminder>"), out.find("</system-reminder>")) {
         if b < a {

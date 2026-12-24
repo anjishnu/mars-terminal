@@ -252,6 +252,8 @@ pub struct Term {
     /// This pane's transcript — every line that has scrolled off, numbered. Written by the
     /// reader thread as it happens; read by `lines()` for a phone paging upward.
     line_log: Arc<Mutex<LineLog>>,
+    /// The last command this shell reported. Empty for a shell that reports none.
+    ran: Arc<Mutex<Option<crate::facts::Ran>>>,
 }
 
 /// Bound on the raw-tap buffer so a firehose against an absent/slow drain can't grow
@@ -285,7 +287,8 @@ pub fn spawn(
     })?;
 
     let shell = crate::sys::shell::default_shell();
-    let mut cmd = CommandBuilder::new(shell);
+    let mut cmd = CommandBuilder::new(&shell);
+    crate::osc133::integrate(&mut cmd, &shell);
     let spawn_cwd = cwd.filter(|d| d.is_dir());
     if let Some(dir) = &spawn_cwd {
         cmd.cwd(dir);
@@ -322,6 +325,8 @@ pub fn spawn(
     let reader_raw_tap_on = raw_tap_on.clone();
     let reader_raw_history = raw_history.clone();
     let reader_line_log = line_log.clone();
+    let ran = Arc::new(Mutex::new(None::<crate::facts::Ran>));
+    let reader_ran = ran.clone();
     let output_tx = tx.clone();
     // Captured for the OSC-133 ledger: exact command records are keyed by session
     // (skipped in standalone mode, which has no session log). The surface label is
@@ -359,17 +364,34 @@ pub fn spawn(
                             tap.extend_from_slice(&buf[..n]);
                         }
                     }
-                    if let Some(sess) = &ledger_session {
-                        for ev in osc.feed(&buf[..n]) {
-                            match ev {
-                                crate::osc133::CmdEvent::Start => cmd_started = Some(Instant::now()),
-                                crate::osc133::CmdEvent::End { command, cwd, exit } => {
-                                    let dur = cmd_started.take().map(|t| t.elapsed().as_secs());
-                                    if let Some(entry) = crate::osc133::to_ledger_entry(
-                                        sess, &ledger_surface, command, cwd, exit, dur,
-                                    ) {
-                                        crate::worklog::record(&entry);
-                                    }
+                    for ev in osc.feed(&buf[..n]) {
+                        let Ok(mut ran) = reader_ran.lock() else { continue };
+                        match ev {
+                            crate::osc133::CmdEvent::Start { command } => {
+                                cmd_started = Some(Instant::now());
+                                *ran = Some(crate::facts::Ran {
+                                    command: command.unwrap_or_default(),
+                                    started: crate::worklog::now_secs(),
+                                    ..Default::default()
+                                });
+                            }
+                            crate::osc133::CmdEvent::End { command, cwd, exit, line } => {
+                                let dur = cmd_started.take().map(|t| t.elapsed().as_secs());
+                                // Two integrations in one shell each report the end. One is enough.
+                                if command.is_none() && dur.is_none() {
+                                    continue;
+                                }
+                                let was = ran.take().unwrap_or_default();
+                                *ran = Some(crate::facts::Ran {
+                                    command: command.clone().unwrap_or(was.command),
+                                    started: was.started,
+                                    ended: Some((crate::worklog::now_secs(), exit)),
+                                    line,
+                                });
+                                if let Some(entry) = ledger_session.as_ref().and_then(|sess| {
+                                    crate::osc133::to_ledger_entry(sess, &ledger_surface, command, cwd, exit, dur)
+                                }) {
+                                    crate::worklog::record(&entry);
                                 }
                             }
                         }
@@ -452,6 +474,7 @@ pub fn spawn(
         raw_tap_on,
         raw_history,
         line_log,
+        ran,
     })
 }
 
@@ -604,12 +627,15 @@ impl Term {
         }
     }
 
+    pub fn ran(&self) -> Option<crate::facts::Ran> {
+        self.ran.lock().ok()?.clone()
+    }
+
     /// The NAME of the foreground command, when one is running (`claude`, `cargo`, …).
     ///
     /// Same source as `foreground_busy` — the PTY's foreground process group — resolved to a
     /// command name. This is how Mars can tell an agent pane from a build: `last_command` only
-    /// records what Mars itself typed, so anything the engineer started by hand is invisible to
-    /// it, and OSC-133 needs shell integration that Mars does not install.
+    /// records what Mars itself typed, and `ran` is silent for a shell Mars cannot hook.
     pub fn foreground_command(&self) -> Option<String> {
         #[cfg(unix)]
         {
