@@ -325,9 +325,13 @@ What that unlocks:
   for you to confirm. Typed a real Mars command instead? It's recognized and run
   directly. (`!` still forces shell, `?` asks, `@` opens Navigator.)
 
-With an agent connected, tabs you haven't named get a quiet auto-generated label
-from their content (rename one yourself and it's yours forever; `auto_name_secs = 0`
-turns it off).
+Tabs you haven't named are offered a label from what is in them: a conversation's title or
+the folder (rename one yourself and it's yours forever; `auto_name_secs = 0` turns it off).
+
+**What each pane is doing** comes from the record, not from a model: the conversation an
+agent keeps, or the command your shell ran and how it ended. Mars calls a model only when
+you ask it something, translate a command or press Explain, and keys on the screen are
+taken out before anything is sent.
 
 ## Rover — your sessions, off this machine
 

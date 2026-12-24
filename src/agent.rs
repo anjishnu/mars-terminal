@@ -77,61 +77,22 @@ pub enum AgentEvent {
     AutoName { tab_id: usize, name: String },
     /// Background session-naming reply (proposed name).
     SessionName { name: String },
-    /// A naming attempt lost. Carries the tab (or None for the session) so the caller can
-    /// schedule a retry instead of retiring the task — silence used to be the only signal a
-    /// name never arrived, and it was indistinguishable from "nothing to name".
-    NameFailed { tab_id: Option<usize> },
     /// W6: one-line verdict on a watched terminal (term id, verdict).
     WatchSummary { term_id: usize, verdict: String },
     /// On-demand summary (workspaces-panel `s`): one line for a surface, term id +
     /// text. Sets the surface's verdict/summary WITHOUT the notice side-effects a
     /// watch fire has (the user asked for it; it's already on screen).
     SurfaceSummary { term_id: usize, text: String },
-    /// Background mission inference over the work journal (one line: what the
-    /// user is working on). Persisted for `mars ls`.
-    Mission { text: String },
     /// A background agent thread finished — clears the `bg_busy` gate even if the
     /// call failed (so one failed request can't wedge all background work).
     BgDone,
     /// W3 shell translate: English → one shell command (fills the SH bar).
     ShellTranslation { command: String, call_id: u64 },
-    /// Shift report: one streamed chunk of the plain-English situation briefing.
-    ShiftDelta { text: String },
-    /// Shift report: the briefing finished streaming.
-    ShiftDone,
-    /// Goals captured at detach — what the user was working toward.
-    Goals { goals: Vec<String> },
-    /// Rover MAP: one-line summary of one workspace's RAW tail, keyed by term id,
-    /// with provider provenance. Cached on the app and pushed in the board frame.
-    RoverSummary { term_id: usize, text: String, provider: String },
-    /// Rover MAP: the call LOST. Silence used to be the only signal, and it is indistinguishable
-    /// from "not tried yet" — so the row kept its deterministic tier-0 line, the next tick saw a
-    /// tier-0 line and fired again, and a DNS outage turned into 16,552 failed calls in two days
-    /// with nothing on any surface saying the upgrade had ever been attempted.
-    RoverSummaryFailed { term_id: usize, error: String },
-    /// Rover REDUCE: the composed mission briefing over the cached per-workspace
-    /// summaries, pushed live to a subscribed phone via the Briefing frame.
-    RoverBrief { text: String },
     Error(String),
 }
 
-/// Human-readable provenance for a model result — the phone's honesty invariant
-/// ("via groq · qwen3.8-27b" / "via laptop"). The key never leaves home, so a
-/// broker call is honestly attributed to the trusted machine, not the phone.
-pub fn provenance(cfg: &AgentConfig) -> String {
-    if cfg.provider == "broker" {
-        "laptop".to_string()
-    } else if cfg.provider == "claude-cli" {
-        format!("Claude Code · {}", cfg.model)
-    } else if cfg.model.is_empty() {
-        cfg.provider.to_string()
-    } else {
-        format!("{} · {}", cfg.provider, cfg.model)
-    }
-}
-
 /// Kebab-case, ≤16 chars, alnum+dash — shared by tab/session auto-naming.
-fn kebab(text: &str) -> String {
+pub(crate) fn kebab(text: &str) -> String {
     let s: String = text
         .trim()
         .to_lowercase()
@@ -583,59 +544,6 @@ pub fn ask(
     });
 }
 
-/// Background tab-naming: tiny prompt, no registry, quiet failure.
-pub fn auto_name(cfg: AgentConfig, tab_id: usize, screen: String, tx: mpsc::Sender<AgentEvent>) {
-    std::thread::spawn(move || {
-        let messages = format_task_messages(crate::prompts::AUTO_NAME_SYSTEM, &screen);
-        // Task tag matches the ring's `auto_name` key (was "auto-name", which
-        // silently skipped tier routing).
-        match chat(&cfg, messages, "auto_name") {
-            Ok(text) => {
-                let name = kebab(&text);
-                if name.is_empty() {
-                    let _ = tx.send(AgentEvent::NameFailed { tab_id: Some(tab_id) });
-                } else {
-                    let _ = tx.send(AgentEvent::AutoName { tab_id, name });
-                }
-            }
-            Err(_) => { let _ = tx.send(AgentEvent::NameFailed { tab_id: Some(tab_id) }); }
-        }
-        let _ = tx.send(AgentEvent::BgDone); // release the gate even on failure
-    });
-}
-
-/// W6: one-line verdict on a watched terminal that went quiet or exited. Runs on
-/// a background thread (even inside the detached daemon) and delivers a Notice.
-pub fn watch_summary(
-    cfg: AgentConfig,
-    term_id: usize,
-    reason: crate::app::WatchReason,
-    tail: String,
-    exit: Option<i32>,
-    quiet_secs: u64,
-    tx: mpsc::Sender<AgentEvent>,
-) {
-    std::thread::spawn(move || {
-        let messages = build_watch_messages(reason, &tail, exit, quiet_secs);
-        match chat(&cfg, messages, "watch") {
-            Ok(text) => {
-                let verdict = text.trim().lines().next().unwrap_or("").trim().to_string();
-                if !verdict.is_empty() {
-                    let _ = tx.send(AgentEvent::WatchSummary { term_id, verdict });
-                }
-            }
-            // Surface the failure instead of going silent (and clear the gate).
-            Err(e) => {
-                let _ = tx.send(AgentEvent::WatchSummary {
-                    term_id,
-                    verdict: format!("⚠ watch couldn't summarize — {e}"),
-                });
-            }
-        }
-        let _ = tx.send(AgentEvent::BgDone); // always release the gate
-    });
-}
-
 /// On-demand summary of a surface — a LOW-tier LLM call (task "summarize"),
 /// user-initiated from the workspaces panel `s`. Same classifier as the watch,
 /// just triggered manually for a live/idle surface that hasn't auto-fired. Emits
@@ -656,82 +564,6 @@ pub fn summarize_surface(cfg: AgentConfig, term_id: usize, tail: String, tx: mps
             }
         }
         let _ = tx.send(AgentEvent::BgDone); // release the gate
-    });
-}
-
-/// Rover MAP: a background one-line summary of ONE workspace's raw tail, for the
-/// phone board. Cheap ("summarize") tier. Interpret-don't-recite / lead-with-the-
-/// action tenets live in the prompt. Quiet on failure — the board keeps its prior
-/// cached line (or the phone falls back), so a stale model can't wedge the board.
-pub fn rover_summarize(cfg: AgentConfig, term_id: usize, tail: String, tx: mpsc::Sender<AgentEvent>) {
-    std::thread::spawn(move || {
-        let summary_system = crate::prompts::resolve("rover_summary", crate::prompts::ROVER_SUMMARY);
-        let mut messages = vec![serde_json::json!({ "role": "system",
-            "content": summary_system.trim_end() })];
-        if let Some(p) = crate::persona::system_message() {
-            messages.push(p); // VOICE-ish: the line is read on a phone glance
-        }
-        messages.push(serde_json::json!({ "role": "user", "content": tail }));
-        // REPORT the loss, never swallow it. Both arms of the old `if let Ok(_)`/`if !empty`
-        // dropped their failure on the floor, which is what let a two-day outage stay invisible.
-        match chat(&cfg, messages, "summarize") {
-            Ok(text) => {
-                let line = text.trim().lines().next().unwrap_or("").trim().to_string();
-                if line.is_empty() {
-                    let _ = tx.send(AgentEvent::RoverSummaryFailed {
-                        term_id,
-                        error: "model returned an empty summary".into(),
-                    });
-                } else {
-                    let _ = tx.send(AgentEvent::RoverSummary {
-                        term_id,
-                        text: line,
-                        provider: provenance(&cfg),
-                    });
-                }
-            }
-            Err(e) => {
-                let _ = tx.send(AgentEvent::RoverSummaryFailed { term_id, error: e.to_string() });
-            }
-        }
-        let _ = tx.send(AgentEvent::BgDone); // always release the gate
-    });
-}
-
-/// Rover REDUCE: compose the mission briefing as a synthesis over the N cached
-/// per-workspace summaries (+ their verdicts), the mission, and the PREVIOUS
-/// briefing for continuity — never re-deriving from raw panes. VOICE task (the
-/// persona applies; the reply is prose, never parsed). Reuses the `shift_brief`
-/// tier — it is the same kind of work. Quiet on failure: the last briefing stands.
-pub fn rover_brief(
-    cfg: AgentConfig,
-    summaries: String,
-    mission: String,
-    prev: String,
-    greeting: String,
-    tx: mpsc::Sender<AgentEvent>,
-) {
-    std::thread::spawn(move || {
-        // Substitute the trusted placeholders first and the screen-derived
-        // summaries LAST, so injected pane text is never re-scanned for holders.
-        let system = crate::prompts::resolve("rover_brief", crate::prompts::ROVER_BRIEF)
-            .trim_end()
-            .replace("{mission}", if mission.is_empty() { "(none inferred)" } else { &mission })
-            .replace("{prev}", if prev.is_empty() { "(this is the first briefing)" } else { &prev })
-            .replace("{greeting}", if greeting.is_empty() { "(none)" } else { &greeting })
-            .replace("{summaries}", &summaries);
-        let mut messages = vec![serde_json::json!({ "role": "system", "content": system })];
-        if let Some(p) = crate::persona::system_message() {
-            messages.push(p); // VOICE task: the witty mission-control voice applies
-        }
-        messages.push(serde_json::json!({ "role": "user", "content": "Report." }));
-        if let Ok(text) = chat(&cfg, messages, "shift_brief") {
-            let brief = text.trim().to_string();
-            if !brief.is_empty() {
-                let _ = tx.send(AgentEvent::RoverBrief { text: brief });
-            }
-        }
-        let _ = tx.send(AgentEvent::BgDone); // always release the gate
     });
 }
 
@@ -773,43 +605,6 @@ pub fn build_watch_messages(
     messages
 }
 
-/// Background mission inference: read the recent work-journal snapshots and
-/// name, in one line, what the user is working on. Quiet failure — a mission
-/// is a nicety, never worth a notice. FORMAT task: no persona, its output is
-/// re-ingested (ls summary, briefings, prompts).
-pub fn infer_mission(cfg: AgentConfig, snapshots: Vec<String>, tx: mpsc::Sender<AgentEvent>) {
-    std::thread::spawn(move || {
-        let messages = format_task_messages(crate::prompts::MISSION_SYSTEM, &snapshots.join("\n"));
-        if let Ok(text) = chat(&cfg, messages, "mission") {
-            let mission = text.trim().lines().next().unwrap_or("").trim().to_string();
-            if !mission.is_empty() {
-                let _ = tx.send(AgentEvent::Mission { text: mission });
-            }
-        }
-        let _ = tx.send(AgentEvent::BgDone);
-    });
-}
-
-/// Background session-naming — like tab naming but for the whole session.
-pub fn name_session(cfg: AgentConfig, screen: String, tx: mpsc::Sender<AgentEvent>) {
-    std::thread::spawn(move || {
-        let messages = format_task_messages(crate::prompts::NAME_SESSION_SYSTEM, &screen);
-        // Tag matches the ring's `name_session` key (was "session-name").
-        match chat(&cfg, messages, "name_session") {
-            Ok(text) => {
-                let name = kebab(&text);
-                if name.is_empty() {
-                    let _ = tx.send(AgentEvent::NameFailed { tab_id: None });
-                } else {
-                    let _ = tx.send(AgentEvent::SessionName { name });
-                }
-            }
-            Err(_) => { let _ = tx.send(AgentEvent::NameFailed { tab_id: None }); }
-        }
-        let _ = tx.send(AgentEvent::BgDone); // release the gate even on failure
-    });
-}
-
 /// W3: turn an English request into ONE shell command (no prose, no fences).
 /// ALWAYS sends exactly one event so the caller's spinner can never wedge.
 /// Synchronous shell translation with memory retrieval + logging. Returns the
@@ -834,99 +629,8 @@ fn is_reasoning_model(model: &str) -> bool {
 /// default key so a tag rename can't silently fall through to the provider
 /// default model again (deliberate non-members: `ask_escalated`, `remote`).
 pub const TASKS: &[&str] = &[
-    "ask", "translate", "watch", "mission", "auto_name", "name_session", "shift_brief",
-    "capture_goals",
+    "ask", "translate", "summarize",
 ];
-
-/// Parse a goal-capture reply into 1-3 clean goal lines (strips list markers,
-/// caps the count). Pure.
-pub fn parse_goals(text: &str) -> Vec<String> {
-    text.lines()
-        .map(|l| {
-            l.trim()
-                .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ')' | '-' | '*' | ' '))
-                .trim()
-                .to_string()
-        })
-        .filter(|l| !l.is_empty())
-        .take(3)
-        .collect()
-}
-
-/// Capture the user's active goals at detach: one low-tier FORMAT call over the
-/// current pane evidence. Quiet failure — goals are a nicety, and a remote
-/// detach may find the tunnel already gone.
-pub fn capture_goals(cfg: AgentConfig, evidence: String, tx: mpsc::Sender<AgentEvent>) {
-    std::thread::spawn(move || {
-        let system = crate::prompts::CAPTURE_GOALS.trim_end().replace("{evidence}", &evidence);
-        let messages = format_task_messages(&system, "What am I working on?");
-        match chat(&cfg, messages, "capture_goals") {
-            Ok(text) => {
-                let goals = parse_goals(&text);
-                if !goals.is_empty() {
-                    let _ = tx.send(AgentEvent::Goals { goals });
-                }
-            }
-            // Goals are a nicety (no user-facing overlay), but a silent failure here
-            // is exactly what hid a dead model for days — leave a line in the log.
-            Err(e) => eprintln!(
-                "[mars] goal capture failed (provider {}, model {}): {e}",
-                cfg.provider, cfg.model
-            ),
-        }
-        let _ = tx.send(AgentEvent::BgDone);
-    });
-}
-
-/// The shift report's plain-English situation briefing — the star of the reattach
-/// overlay. A single VOICE call over the deterministic row evidence, so the
-/// persona applies (the reply is displayed as prose, never machine-parsed, so
-/// there's no format to corrupt). Streams token by token into the overlay; a
-/// non-streaming provider (broker) delivers it in one delta. On failure the
-/// overlay keeps its deterministic templated narrative.
-pub fn shift_brief(
-    cfg: AgentConfig,
-    away: String,
-    mission: String,
-    prev: String,
-    evidence: String,
-    tx: mpsc::Sender<AgentEvent>,
-) {
-    std::thread::spawn(move || {
-        let system = crate::prompts::SHIFT_BRIEF
-            .trim_end()
-            .replace("{away}", &away)
-            .replace("{mission}", if mission.is_empty() { "(none inferred)" } else { &mission })
-            .replace("{prev}", if prev.is_empty() { "(this is the first briefing)" } else { &prev })
-            .replace("{evidence}", &evidence);
-        let mut messages = vec![serde_json::json!({ "role": "system", "content": system })];
-        if let Some(p) = crate::persona::system_message() {
-            messages.push(p); // VOICE task: the witty mission-control voice applies
-        }
-        messages.push(serde_json::json!({ "role": "user", "content": "Report." }));
-        let streamed = std::cell::Cell::new(false);
-        let mut on_delta = |d: &str| {
-            streamed.set(true);
-            let _ = tx.send(AgentEvent::ShiftDelta { text: d.to_string() });
-        };
-        match chat_with_id_streaming(&cfg, messages, "shift_brief", "n/a", &mut on_delta) {
-            Ok((text, _)) if !streamed.get() && !text.trim().is_empty() => {
-                // A non-streaming provider (broker) never fired the sink — deliver
-                // the whole briefing as one delta so the overlay shows it.
-                let _ = tx.send(AgentEvent::ShiftDelta { text });
-            }
-            Err(e) => {
-                eprintln!(
-                    "[mars] shift_brief enrichment failed (provider {}, model {}): {e}",
-                    cfg.provider, cfg.model
-                );
-            }
-            _ => {} // streamed already, or empty (keep the templated line)
-        }
-        let _ = tx.send(AgentEvent::ShiftDone);
-        let _ = tx.send(AgentEvent::BgDone);
-    });
-}
 
 /// FORMAT-task builder for translate: machine-parsed output, so the persona
 /// NEVER appears here (selfcheck-pinned). Pure.
@@ -1110,6 +814,15 @@ fn chat_inner(
     retrieval: &str,
     mut sink: DeltaSink,
 ) -> anyhow::Result<(String, u64)> {
+    let messages: Vec<serde_json::Value> = messages
+        .into_iter()
+        .map(|mut m| {
+            if let Some(clean) = m["content"].as_str().map(crate::redact::redact) {
+                m["content"] = clean.into();
+            }
+            m
+        })
+        .collect();
     // The broker is a TRANSPORT, not a provider — it is a way to deliver a call, not a choice
     // of credential. It used to early-return here, above the rotation loop, so every retry and
     // every failure classification was unreachable from a brokered call: `ask` (direct) rotated
@@ -1321,6 +1034,10 @@ fn is_provider_exhausted(e: &anyhow::Error) -> bool {
     .any(|p| m.contains(p))
 }
 
+/// Models a provider has said it no longer serves. Asked once per process, then skipped.
+static RETIRED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(String, String)>>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// One provider attempt: tier-resolve, call, log. Split from `chat_inner` so
 /// the rotation loop logs every attempt as its own call record.
 fn attempt(
@@ -1330,6 +1047,10 @@ fn attempt(
     retrieval: &str,
     sink: DeltaSink,
 ) -> anyhow::Result<(String, u64)> {
+    let known = (cfg.provider.to_string(), cfg.model.clone());
+    if RETIRED.lock().is_ok_and(|r| r.contains(&known)) {
+        return Err(anyhow::Error::new(ModelUnavailable(format!("{} is no longer offered", cfg.model))));
+    }
     let call_id = crate::llm_log::next_call_id();
     // The model is already tier-resolved by `chat_inner`, which owns the candidate
     // order (in-tier fallback + cross-provider rotation, MARS_LLM_MODEL honored).
@@ -1375,6 +1096,11 @@ fn attempt(
             Ok((strip_reasoning(&text), call_id))
         }
         Err(e) => {
+            if e.downcast_ref::<ModelUnavailable>().is_some() {
+                if let Ok(mut r) = RETIRED.lock() {
+                    r.insert(known);
+                }
+            }
             let msg = e.to_string();
             crate::llm_log::record(&crate::llm_log::CallRecord {
                 call_id, task, provider: cfg.provider, model: &cfg.model, retrieval,

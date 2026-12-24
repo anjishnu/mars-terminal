@@ -1,0 +1,32 @@
+# Written by Mars, for the shells it opens. It reports each command and how it ended, so a pane can
+# say "npm run deploy failed" instead of guessing from the screen. Your own files are not changed.
+
+# Hand zsh straight back to your own folder: everything after this line loads exactly as it would
+# have, history file included.
+if [[ -n ${MARS_ZDOTDIR+x} ]]; then
+  export ZDOTDIR=$MARS_ZDOTDIR
+else
+  unset ZDOTDIR
+fi
+unset MARS_ZDOTDIR
+[[ -f ${ZDOTDIR:-$HOME}/.zshenv ]] && source ${ZDOTDIR:-$HOME}/.zshenv
+
+if [[ -o interactive ]]; then
+  __mars_preexec() {
+    emulate -L zsh
+    __mars_ran=1
+    [[ -n $1 ]] && print -rn -- $'\e]633;E;'"${${1[1,400]}//[[:cntrl:]]/ }"$'\a'
+    print -rn -- $'\e]133;C\a'
+  }
+  __mars_precmd() {
+    local code=$?
+    emulate -L zsh
+    [[ -n $__mars_ran ]] && print -rn -- $'\e]133;D;'$code$'\a'
+    __mars_ran=
+    return $code
+  }
+  typeset -g __mars_ran=
+  typeset -ga preexec_functions precmd_functions
+  preexec_functions=(__mars_preexec $preexec_functions)
+  precmd_functions=(__mars_precmd $precmd_functions)
+fi

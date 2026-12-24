@@ -1188,8 +1188,16 @@ pub fn notify_frame_from_board(
             // `ageSecs` only for a board old enough not to carry it, where the two agree for the
             // short-lived commands that case covers.
             stall_secs: r["quietSecs"].as_u64().or_else(|| r["ageSecs"].as_u64()).unwrap_or(0),
-            prompt: r["blocked"]["prompt"].as_str().map(str::to_string),
-            asks: r["blocked"]["options"].as_array().is_some_and(|o| !o.is_empty()),
+            prompt: r["blocked"]["prompt"]
+                .as_str()
+                .or_else(|| r["facts"]["now"].as_str().filter(|_| r["facts"]["state"] == "waiting"))
+                .map(str::to_string),
+            asks: r["blocked"]["options"].as_array().is_some_and(|o| !o.is_empty())
+                || r["facts"]["state"] == "waiting",
+            finished: r["facts"]["now"]
+                .as_str()
+                .filter(|now| r["facts"]["state"] == "finished" && !now.is_empty())
+                .map(str::to_string),
         })
         .collect();
     let n = crate::manager::push_candidate(&facts, watched, sent, ts, t)?;
@@ -3811,6 +3819,13 @@ fn handle_client_msg(
                         pane, data: keys.to_string(),
                     });
                 }
+            }
+        }
+        // One pane, explained once, by the session that holds its screen.
+        Some("explain") => {
+            let pane = v.get("paneId").and_then(|x| x.as_str()).and_then(|s| s.parse::<usize>().ok());
+            if let Some(pane) = pane.filter(|_| llm_spend_allowed()) {
+                let _ = session::write_frame(writer, &ClientFrame::Explain { pane });
             }
         }
         // LLM proxy — the phone asks, the host answers with its own key.

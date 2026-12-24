@@ -46,6 +46,8 @@ pub struct PaneRow {
     /// What the pane is RUNNING, from the PTY's foreground process group (`claude`, `cargo`, …).
     /// Absent means the pane sits at a prompt — not that nothing is known.
     pub cmd: Option<String>,
+    /// What the pane is about: its conversation's title or its last command, else its name.
+    pub title: String,
 }
 
 #[derive(Clone, Debug)]
@@ -499,56 +501,18 @@ fn coarse_age(secs: u64) -> String {
 /// out one character at a time reads as a bug, so the narrative and the document are separate
 /// renderings of the same facts rather than one being derived from the other.
 fn session_narrative(s: &SessionSnap) -> String {
-    let blocked: Vec<&PaneRow> = s.panes.iter().filter(|p| p.verdict == "blocked").collect();
-    let failed: Vec<&PaneRow> = s.panes.iter().filter(|p| p.verdict == "failed").collect();
-    let stalled: Vec<&PaneRow> = s.panes.iter().filter(|p| p.verdict == "stalled").collect();
-    let running = s.panes.iter().filter(|p| p.verdict == "running").count();
-    let done = s.panes.iter().filter(|p| p.verdict == "done").count();
-    let names = |v: &[&PaneRow]| -> String {
-        let n: Vec<&str> = v.iter().map(|p| p.name.as_str()).collect();
-        match n.len() {
-            0 => String::new(),
-            1 => n[0].to_string(),
-            2 => format!("{} and {}", n[0], n[1]),
-            _ => format!("{} and {} others", n[0], n.len() - 1),
-        }
-    };
-    let mut parts: Vec<String> = Vec::new();
-    if !blocked.is_empty() {
-        let oldest = blocked.iter().map(|p| p.age_secs).max().unwrap_or(0);
-        parts.push(format!(
-            "{} {} waiting on you — {}.",
-            names(&blocked),
-            if blocked.len() == 1 { "is" } else { "are" },
-            coarse_age(oldest)
-        ));
-    }
-    if !failed.is_empty() {
-        parts.push(format!(
-            "{} {} failed.",
-            names(&failed),
-            if failed.len() == 1 { "has" } else { "have" }
-        ));
-    }
-    if !stalled.is_empty() {
-        let oldest = stalled.iter().map(|p| p.age_secs).max().unwrap_or(0);
-        parts.push(format!(
-            "{} {} been silent for {} with something still running.",
-            names(&stalled),
-            if stalled.len() == 1 { "has" } else { "have" },
-            coarse_age(oldest)
-        ));
-    }
-    if running > 0 {
-        parts.push(format!("{running} still running."));
-    }
-    if done > 0 {
-        parts.push(format!("{done} finished clean."));
-    }
-    if parts.is_empty() {
-        return "The board is quiet — nothing running, nothing waiting on you.".into();
-    }
-    parts.join(" ")
+    use crate::briefing::Verdict;
+    crate::facts::brief(s.panes.iter().map(|p| {
+        let verdict = match p.verdict.as_str() {
+            "blocked" => Verdict::Blocked,
+            "failed" => Verdict::Failed,
+            "stalled" => Verdict::Stalled,
+            "running" => Verdict::Running,
+            "done" => Verdict::Done,
+            _ => Verdict::Context,
+        };
+        (verdict, p.title.as_str(), p.why.trim())
+    }))
 }
 
 fn session_briefing(s: &SessionSnap, _ts: u64) -> String {
@@ -1029,6 +993,11 @@ fn parse_board(json: &str) -> Option<SessionSnap> {
             // its spinner.
             chat: r["chat"].as_str().filter(|s| !s.is_empty()).map(String::from),
             cmd: r["cmd"].as_str().filter(|s| !s.is_empty()).map(String::from),
+            title: [&r["facts"]["title"], &r["name"]]
+                .into_iter()
+                .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
+                .unwrap_or_default()
+                .to_string(),
         })
         .collect();
     Some(SessionSnap {
@@ -2468,7 +2437,7 @@ pub fn emit(
                 let sig = signals(&tail, &delta);
                 serde_json::json!({
                     "id": p.id, "paneId": p.pane_id, "name": p.name, "verdict": p.verdict,
-                    "kind": p.kind, "why": p.why, "ageSecs": p.age_secs,
+                    "kind": p.kind, "why": p.why, "ageSecs": p.age_secs, "title": p.title,
                     "blockedPrompt": p.blocked_prompt,
                     "focused": p.focused,
                     // WHAT THE PANE IS DOING, not what its spinner looks like.
@@ -2780,8 +2749,8 @@ fn fingerprint_material(s: &SessionSnap) -> String {
         .iter()
         .map(|p| {
             format!(
-                "{}|{}|{}|{}|{}",
-                p.pane_id, p.name, p.verdict, p.kind,
+                "{}|{}|{}|{}|{}|{}",
+                p.pane_id, p.name, p.title, p.verdict, p.kind,
                 p.blocked_prompt.as_deref().unwrap_or("")
             )
         })
@@ -2805,6 +2774,10 @@ fn fingerprint_material(s: &SessionSnap) -> String {
 /// has had, and a test that cannot reach them is a test of something else.
 pub fn detail_fingerprint_for_test(board_json: &str) -> String {
     parse_board(board_json).map(|s| fingerprint_detail(&s)).unwrap_or_default()
+}
+
+pub fn material_fingerprint_for_test(board_json: &str) -> String {
+    parse_board(board_json).map(|s| fingerprint_material(&s)).unwrap_or_default()
 }
 
 fn fingerprint_detail(s: &SessionSnap) -> String {
@@ -2883,6 +2856,7 @@ fn read_all_sessions() -> Vec<SessionSnap> {
                     // Reading a STORED snapshot back, so these come from the snapshot's own keys.
                     chat: w["chat"].as_str().filter(|s| !s.is_empty()).map(String::from),
                     cmd: w["cmd"].as_str().filter(|s| !s.is_empty()).map(String::from),
+                    title: w["title"].as_str().or(w["name"].as_str()).unwrap_or_default().to_string(),
                 }).collect::<Vec<_>>()).unwrap_or_default();
                 (v["health"].as_str().unwrap_or_default().to_string(), panes)
             })
@@ -3353,6 +3327,8 @@ pub struct PaneFacts {
     pub prompt: Option<String>,
     /// A menu is on its screen: a question with choices, read off the pane rather than inferred.
     pub asks: bool,
+    /// What it said when it finished, for an agent whose turn is over.
+    pub finished: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3475,7 +3451,8 @@ pub fn push_candidate(
         // Gate 1 — someone is waiting on YOU. `blocked` was measured firing zero times across
         // 108 snapshots, so a push gated on that verdict would deliver nothing at all; the real
         // signal is a stall on a pane running an interactive agent.
-        if p.verdict != "stalled" || !is_agent(p.cmd.as_deref()) {
+        // An agent whose turn is over is the same silence, with its last words known.
+        if (p.verdict != "stalled" && p.finished.is_none()) || !is_agent(p.cmd.as_deref()) {
             continue;
         }
         // Gate 2 — it has waited long enough to be real, not a flap.
@@ -3499,10 +3476,11 @@ pub fn push_candidate(
             session: p.session.clone(),
             pane: p.pane.clone(),
             title: match prompt {
+                _ if p.finished.is_some() => format!("{} finished in {}", p.cmd.as_deref().unwrap_or("your agent"), p.pane),
                 Some(_) => format!("{} needs an answer in {}", p.cmd.as_deref().unwrap_or("your agent"), p.pane),
                 None => format!("{} is waiting in {}", p.cmd.as_deref().unwrap_or("your agent"), p.pane),
             },
-            body: prompt.unwrap_or("It has produced nothing for a while.").to_string(),
+            body: p.finished.as_deref().or(prompt).unwrap_or("It has produced nothing for a while.").to_string(),
             // Derived, not invented: a stalled agent at a prompt genuinely does keep waiting, and
             // saying so is what converts an open loop into an informed choice to ignore it. With
             // no prompt on screen we do not know what happens next, so we say nothing.

@@ -172,6 +172,8 @@ pub enum ClientFrame {
     /// Pane-targeted raw input from a Rover subscriber (answering a `[y/N]`) — written
     /// straight to that pane's terminal, WITHOUT taking over the session.
     PaneInput { pane: usize, data: String },
+    /// Someone pressed Explain on a pane: ask the model once. The answer rides on its board row.
+    Explain { pane: usize },
     /// Start (`Some`) or stop (`None`) streaming a pane's screen to this subscriber —
     /// the phone watching a terminal (e.g. Claude Code) live. `cols`/`rows` are the
     /// viewer's size: while the session is detached, the watched pane is reflowed to fit.
@@ -1108,6 +1110,7 @@ enum SrvEvent {
     /// to this stream. Does NOT touch client ownership (non-takeover glance).
     Subscribe { stream: crate::sys::control::Stream },
     Board { stream: crate::sys::control::Stream },
+    Explain { pane: usize },
     /// A subscriber wrote raw input to a pane (the phone answering a prompt).
     PaneInput { pane: usize, data: String },
     /// A subscriber wants to watch (or stop watching) a pane's screen, at their size.
@@ -1946,6 +1949,7 @@ pub fn server_main(name: &str, file: Option<String>) -> Result<()> {
                     }
                 }
             }
+            Ok(SrvEvent::Explain { pane }) => app.explain_pane(pane),
             Ok(SrvEvent::PaneInput { pane, data }) => {
                 // The phone answered a prompt — write it to that pane's terminal.
                 app.write_to_pane(pane, &data);
@@ -2485,6 +2489,11 @@ fn client_connection(
                 match serde_json::from_str::<ClientFrame>(line.trim()) {
                     Ok(ClientFrame::PaneInput { pane, data }) => {
                         if tx.send(SrvEvent::PaneInput { pane, data }).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(ClientFrame::Explain { pane }) => {
+                        if tx.send(SrvEvent::Explain { pane }).is_err() {
                             break;
                         }
                     }
@@ -3040,6 +3049,45 @@ pub(crate) fn conversation_belongs(id: &str, recorded_cwd: Option<&str>, pane_cw
     crate::conv::transcript_dir(id).is_none_or(|d| d == want)
 }
 
+/// Did the process now holding `pid` write this session file? Compares start times: the file has
+/// its writer's as `ps` prints it in UTC, or as clock ticks where Claude Code read `/proc`.
+fn wrote_by(pid: i32, file: &serde_json::Value) -> bool {
+    let Some(want) = file["procStart"].as_str().filter(|s| !s.is_empty()) else { return false };
+    if file["pid"].as_i64() != Some(pid as i64) {
+        return false;
+    }
+    static KNOWN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(i32, String), bool>>> =
+        std::sync::LazyLock::new(Default::default);
+    let key = (pid, want.to_string());
+    if let Some(known) = KNOWN.lock().ok().and_then(|k| k.get(&key).copied()) {
+        return known;
+    }
+    let words = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+    let ps = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .env("TZ", "UTC")
+        .env("LC_ALL", "C")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    // Field 22 of the stat line; the name in field 2 may hold spaces, so count from its bracket.
+    let ticks = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| s.rsplit_once(')')?.1.split_whitespace().nth(19).map(str::to_string));
+    let same = words(&ps) == words(want) || ticks.as_deref() == Some(want);
+    if let Ok(mut k) = KNOWN.lock() {
+        k.insert(key, same);
+    }
+    same
+}
+
+/// Claude Code's own record of this process: `idle`, `busy`, and a few it adds over time.
+pub fn claude_status(pid: i32) -> Option<String> {
+    let file = crate::sys::paths::home_dir()?.join(".claude").join("sessions").join(format!("{pid}.json"));
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
+    Some(v["status"].as_str().unwrap_or("").to_string())
+}
+
 /// `cwd` is the pane's own directory, and every id below is checked against it before it is
 /// returned — a pid alone cannot say whether the conversation it names is this pane's.
 fn claude_session_of(pid: i32, cwd: &str) -> Option<String> {
@@ -3054,11 +3102,15 @@ fn claude_session_of(pid: i32, cwd: &str) -> Option<String> {
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
     {
         if let Some(id) = v["sessionId"].as_str().filter(|s| !s.is_empty()) {
-            // FAIL CLOSED. The file carries the cwd beside the id and nothing used to read it, so a
-            // pid that resolved to another project's session was adopted in silence. Returning
-            // `None` here puts the picker in front of the reader, which is the honest answer to
-            // "we cannot tell", and one they can correct once.
-            return conversation_belongs(id, v["cwd"].as_str(), cwd).then(|| id.to_string());
+            // FAIL CLOSED. A pid is reused, so a file left behind by another project's session can
+            // answer to this one. Returning `None` puts the picker in front of the reader, which is
+            // the honest answer to "we cannot tell", and one they can correct once.
+            //
+            // A different folder is not disagreement by itself: `cd project && claude` is how
+            // people start it. What settles it is whether this process is the one that wrote the
+            // file, and the file records when its writer started.
+            return (conversation_belongs(id, v["cwd"].as_str(), cwd) || wrote_by(pid, &v))
+                .then(|| id.to_string());
         }
     }
 
@@ -3691,16 +3743,12 @@ fn trim_verdict(v: &str) -> String {
 /// failure/block that needs you, (2) the goals captured at the last detach —
 /// the concrete intent, (3) a recent inferred mission, (4) the freshest real
 /// event — all age-gated, so a days-old line never masquerades as current.
-/// (5) When a fresh summary is being generated right now, say "…summarizing…"
-/// rather than surface something stale. (6) A deterministic floor so a live
+/// (5) A deterministic floor so a live
 /// session is never blank. Lifecycle noise and rambling verdicts never win.
 pub fn session_summary(name: &str) -> String {
     // Anything older than this isn't "what's happening now"; it ages out of the
     // headline tiers and the floor (dir · cmd · ago) carries the honest staleness.
     const FRESH_SECS: u64 = 3 * 86_400;
-    // Show "…summarizing…" for at most this long after a detach fires the capture
-    // call — if the model never lands, the placeholder gives way to the floor.
-    const SUMMARIZING_TTL: u64 = 300;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -3735,14 +3783,7 @@ pub fn session_summary(name: &str) -> String {
             return format!("{} · {}", trim_verdict(&e.verdict), crate::worklog::ago(e.ts));
         }
     }
-    // 5. A fresh summary is being generated right now (the detach fired the LLM
-    //    call) — say so, rather than surface something stale, until it lands.
-    if let Some(ts) = crate::worklog::summarizing_since(name) {
-        if now.saturating_sub(ts) < SUMMARIZING_TTL {
-            return "…summarizing…".to_string();
-        }
-    }
-    // 6. Floor — a live session is NEVER blank, even with no model summary and
+    // 5. Floor — a live session is NEVER blank, even with no model summary and
     //    only lifecycle noise in the journal. The freshest line of any kind still
     //    says where and when: the working directory and how long ago. This is the
     //    deterministic guarantee — it does not depend on any LLM call landing.
