@@ -5768,7 +5768,6 @@ fi
         assert!(retrieval::fewshot_for("x").is_empty());
         assert!(retrieval::docs_context_for("x").is_none());
         assert!(retrieval::command_memory_path().is_none());
-        assert!(redact::denylist_path().is_none());
         assert!(retrieval::load_command_records().is_empty());
         retrieval::remember_command("a", "b");
         std::env::remove_var("MARS_MEMORY");

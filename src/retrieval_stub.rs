@@ -34,10 +34,6 @@ pub fn command_memory_path() -> Option<PathBuf> {
     None
 }
 
-pub fn denylist_path() -> Option<PathBuf> {
-    None
-}
-
 pub fn remember_command(_request: &str, _command: &str) {}
 
 pub fn load_command_records() -> Vec<CommandMemory> {
