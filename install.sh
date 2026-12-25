@@ -106,7 +106,12 @@ prebuilt() {
 # ── 3. Or compile it ─────────────────────────────────────────────────────────
 from_source() {
 dir="$HOME/.cargo/bin"
-if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1 \
+if [ "$OS" = Darwin ]; then
+  # A Mac always has a `cc`; without Apple's tools it is a placeholder that only offers to install them.
+  xcode-select -p >/dev/null 2>&1 || die "Apple's command line tools are missing — Rust needs them to link binaries. Fix:
+    xcode-select --install
+  then re-run this script."
+elif ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1 \
    && ! command -v clang >/dev/null 2>&1; then
   # Without a linker, cargo fails MID-BUILD with a cryptic error — stop now, clearly.
   die "no C linker (cc/gcc/clang) — Rust needs one to link binaries. Fix:
@@ -137,7 +142,7 @@ else
     say "no Rust toolchain — installing rustup (official installer)…"
   fi
   eval "$FETCH https://sh.rustup.rs" | sh -s -- -y --profile minimal \
-    || die "rustup installation failed — see output above (network? proxy?)."
+    && [ -f "$HOME/.cargo/env" ] || die "rustup installation failed — see output above (network? proxy?)."
   . "$HOME/.cargo/env"
   cargo_ok || die "Rust is still older than 1.$MSRV_MINOR — try: rustup update stable"
 fi

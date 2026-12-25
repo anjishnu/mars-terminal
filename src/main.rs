@@ -6014,6 +6014,7 @@ fi
         assert!(broker::INSTALL_SH.contains("releases/latest/download") && broker::INSTALL_SH.contains("SHA256SUMS"),
             "embedded install.sh no longer checks a ready-made build before compiling");
         assert!(broker::INSTALL_SH.contains("MINGW"), "embedded install.sh lost the Windows guard");
+        assert!(broker::INSTALL_SH.contains("xcode-select --install"), "embedded install.sh lost the Mac tools check");
         assert!(
             !ssh::installer_payload().contains('\r'),
             "embedded installer payload must use Unix line endings"
