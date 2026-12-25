@@ -7115,6 +7115,13 @@ fi
             assert_eq!(menu_keys(1, 0), "\x1b[A\r");
             assert_eq!(menu_keys(0, 2), "\x1b[B\x1b[B\r");
             assert_eq!(menu_keys(1, 1), "\r");
+            // Claude's trust question has no numbers, and starts on No.
+            let trust = "────\n Trust this folder?\n /w/new\n Files here can run code without asking.\n ❯ No, exit\n   Yes, I trust this folder\n enter to confirm · esc to cancel";
+            let t = menu_of(trust).expect("the trust question was not read");
+            assert_eq!((t.question.as_str(), t.cursor, t.detail[0].as_str()), ("Trust this folder?", 0, "/w/new"));
+            assert_eq!(t.options, vec!["No, exit".to_string(), "Yes, I trust this folder".to_string()]);
+            assert!(menu_of(&trust.replace("❯ No", "  No")).is_none(), "no cursor, no question");
+            assert!(menu_of(&format!("{trust}\nburner $ ls\na\nb\nc")).is_none(), "answered and scrolled up");
             // Not menus: Claude's own numbered prose has no cursor, and a list scrolled up out of
             // the way is not what the screen is waiting on.
             assert!(menu_of("I'll do three things:\n1. Fix the reader\n2. Add a test\n3. Ship it").is_none(),
