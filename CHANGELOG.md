@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- **Pick a terminal's conversation from Rover.** When Mars cannot tell, Rover asks. The likeliest
+  come first with the reason for each, and the folders can be walked. Mars holds the pick through a
+  restart and drops it when the terminal moves to another conversation. Automated calls and old
+  copies are not offered.
+
 ### Fixed
 
 - **A terminal keeps its Claude conversation.** Mars lost it when Claude was started in another

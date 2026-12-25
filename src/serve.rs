@@ -4058,6 +4058,39 @@ fn handle_client_msg(
                 .to_string(),
             );
         }
+        // The same question for one terminal: every conversation, likeliest first. Off the socket's
+        // thread, because matching the screen reads the end of each recent transcript.
+        Some("agent.find") => {
+            let pane = v.get("paneId").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            let cwd = v.get("cwd").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            let open: Vec<String> = v.get("open").and_then(|x| x.as_array()).into_iter().flatten()
+                .filter_map(|c| c.as_str().map(str::to_string))
+                .collect();
+            let session_name = socket.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let list = crate::timeline::ranked(&crate::timeline::Clues {
+                    cwd: &cwd,
+                    screen: &crate::manager::pane_tail_now(&session_name, &pane, 60),
+                    open: &open,
+                    running: session::running(),
+                });
+                let _ = tx.send(
+                    serde_json::json!({ "t": "agent.candidates", "paneId": pane, "candidates": list, "scoped": true, "ranked": true })
+                        .to_string(),
+                );
+            });
+        }
+        // A person picked one. Mars holds it only while Claude has it on a screen.
+        Some("agent.bind") => {
+            let pane = v.get("paneId").and_then(|x| x.as_str()).and_then(|s| s.parse::<usize>().ok());
+            let chat = v.get("chat").and_then(|x| x.as_str()).filter(|c| session::valid_chat_id(c));
+            if let (Some(pane), Some(chat)) = (pane, chat) {
+                if let Ok(mut conn) = crate::sys::control::connect(socket) {
+                    let _ = session::write_frame(&mut conn, &ClientFrame::BindChat { pane, chat: chat.to_string() });
+                }
+            }
+        }
         // The agent conversation as rows, for the phone's timeline lens.
         //
         // The CHAT ID COMES FROM THE CLIENT, and that is safe for exactly one reason: it flows

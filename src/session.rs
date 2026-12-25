@@ -80,6 +80,9 @@ pub enum ClientFrame {
     Kill,
     /// Rename the session (used by `mars rename <old> <new>`).
     Rename { to: String },
+    /// A person said which conversation this pane shows. On a connection of its own, so a session
+    /// too old to know the frame drops that and not the phone's board.
+    BindChat { pane: usize, chat: String },
     /// Open a file as a new tab in the running session (used by a nested
     /// `mars <file>` run from a terminal pane inside this session).
     Open { path: String },
@@ -1093,6 +1096,7 @@ enum SrvEvent {
     /// A nested `mars <file>` — open it as a new tab here.
     OpenFile(String),
     /// Hand a brief to the agent in a pane — refused unless that agent carries the worker scope.
+    BindChat { pane: usize, chat: String },
     AssignBrief { pane: usize, brief: String },
     /// Mint a brief and set a planner drafting it — refused unless that agent carries the planner
     /// scope.
@@ -1963,6 +1967,10 @@ pub fn server_main(name: &str, file: Option<String>) -> Result<()> {
                 // The phone answered a prompt — write it to that pane's terminal.
                 app.write_to_pane(pane, &data);
             }
+            Ok(SrvEvent::BindChat { pane, chat }) => {
+                app.bind_chat(pane, chat);
+                app.needs_redraw = true;
+            }
             Ok(SrvEvent::AssignBrief { pane, brief }) => {
                 // THE ONE PLACE THIS CAN BE REFUSED, AND IT FAILS CLOSED.
                 //
@@ -2390,6 +2398,10 @@ fn client_connection(
         Ok(ClientFrame::Rename { to }) => {
             let _ = tx.send(SrvEvent::Rename(to.clone()));
             let _ = send_exit(&stream, &format!("rename to '{to}' requested"));
+            return;
+        }
+        Ok(ClientFrame::BindChat { pane, chat }) => {
+            let _ = tx.send(SrvEvent::BindChat { pane: *pane, chat: chat.clone() });
             return;
         }
         Ok(ClientFrame::Open { path }) => {
@@ -3055,30 +3067,75 @@ pub const NOT_CLAUDE: &str = "Claude is not running here";
 /// Which conversation is the `claude` at `pid` showing? The one place that decides, for the board,
 /// the phone and restart alike. It follows ids and never searches: an `Err` says why there is no
 /// answer, and every caller must treat that as "ask", not as leave to guess.
-pub fn link(pid: i32, pane_cwd: &str) -> std::result::Result<Link, &'static str> {
-    let dir = crate::sys::paths::home_dir().ok_or("No home folder")?.join(".claude").join("sessions");
-    link_in(&dir, pid, pane_cwd, || {
+///
+/// `picked` is what a person said it shows. It holds only while Claude has that conversation on a
+/// screen, so it lapses by itself when the terminal moves on.
+pub fn link(pid: i32, pane_cwd: &str, picked: Option<&str>) -> std::result::Result<Link, &'static str> {
+    let dir = records_dir().ok_or("No home folder")?;
+    link_in(&dir, pid, pane_cwd, picked, || {
         let ps = std::process::Command::new("ps").args(["-o", "command=", "-p", &pid.to_string()]).output();
         ps.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
     })
+}
+
+fn records_dir() -> Option<std::path::PathBuf> {
+    Some(crate::sys::paths::home_dir()?.join(".claude").join("sessions"))
+}
+
+fn record(p: std::path::PathBuf) -> Option<serde_json::Value> {
+    serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+}
+
+fn records(dir: &std::path::Path) -> impl Iterator<Item = serde_json::Value> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| record(e.path()))
+}
+
+/// A pid is reused, so a record left behind by a dead process can answer for a live one. Its
+/// writer's start time settles that.
+fn live(v: &serde_json::Value) -> bool {
+    v["pid"].as_i64().is_some_and(|p| wrote_by(p as i32, v))
+}
+
+fn on_screen(v: &serde_json::Value) -> bool {
+    v["parkedJobId"].is_null() && v["unwatched"].as_bool() != Some(true)
+}
+
+/// Every conversation Claude is running, and whether a terminal is showing it.
+pub fn running() -> std::collections::HashMap<String, bool> {
+    let all = records_dir().map(|d| records(&d).filter(live).collect::<Vec<_>>()).unwrap_or_default();
+    // A window that sent its conversation away still names it. That copy is not running.
+    all.iter()
+        .filter(|v| v["parkedJobId"].is_null())
+        .filter_map(|v| Some((v["sessionId"].as_str()?.to_string(), on_screen(v))))
+        .collect()
+}
+
+/// Where the Claude at `pid` runs, when it says. It can say this and not which conversation.
+pub fn claude_cwd(pid: i32) -> Option<String> {
+    let v = record(records_dir()?.join(format!("{pid}.json"))).filter(live)?;
+    Some(v["cwd"].as_str()?.to_string())
 }
 
 pub(crate) fn link_in(
     dir: &std::path::Path,
     pid: i32,
     pane_cwd: &str,
+    picked: Option<&str>,
     command: impl FnOnce() -> String,
 ) -> std::result::Result<Link, &'static str> {
-    let read = |p: std::path::PathBuf| -> Option<serde_json::Value> {
-        serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
-    };
-    // A pid is reused, so a record left behind by a dead process can answer for a live one. Its
-    // writer's start time settles that. The folder is only for a Claude too old to record one.
-    let live = |v: &serde_json::Value| match v["procStart"].as_str() {
-        Some(_) => v["pid"].as_i64().is_some_and(|p| wrote_by(p as i32, v)),
+    // The folder is only for a Claude too old to record when it started.
+    let ours = |v: &serde_json::Value| match v["procStart"].as_str() {
+        Some(_) => live(v),
         None => v["cwd"].as_str().is_some_and(|c| c.trim_end_matches('/') == pane_cwd.trim_end_matches('/')),
     };
-    let window = read(dir.join(format!("{pid}.json"))).filter(|v| v["pid"].as_i64() == Some(pid as i64) && live(v));
+    let window = record(dir.join(format!("{pid}.json"))).filter(|v| v["pid"].as_i64() == Some(pid as i64) && ours(v));
+    if let Some(chat) = picked {
+        // Only a background conversation: any other belongs to the terminal it runs in.
+        let is = |v: &serde_json::Value| v["sessionId"].as_str() == Some(chat) && v["jobId"].is_string();
+        if let Some(v) = records(dir).find(|v| is(v) && on_screen(v) && live(v)) {
+            return link_of_record(&v);
+        }
+    }
     // A conversation sent to the background runs in another process, under a job id. The window that
     // sent it keeps its own, now stale, conversation and names the job. `claude attach <job>` writes
     // no record at all, and its command line names the job; it becomes `claude agents` on leaving.
@@ -3099,22 +3156,22 @@ pub(crate) fn link_in(
     let found = match job {
         None => window,
         Some(job) => {
-            let shown = std::fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| read(e.path()))
-                .find(|v| v["jobId"].as_str() == Some(job.as_str()) && live(v))
+            let shown = records(dir)
+                .find(|v| v["jobId"].as_str() == Some(job.as_str()) && ours(v))
                 .ok_or("Its background conversation is not running")?;
             // The window names what it SENT to the background, not what it shows now: open another
             // conversation there and the name stays. Claude marks one no terminal is showing.
-            if shown["unwatched"].as_bool() == Some(true) {
+            if !on_screen(&shown) {
                 return Err("Its background conversation is not the one on screen");
             }
             Some(shown)
         }
     };
-    let text = |k: &str| found.as_ref().and_then(|v| v[k].as_str()).unwrap_or("").to_string();
+    link_of_record(&found.unwrap_or_default())
+}
+
+fn link_of_record(v: &serde_json::Value) -> std::result::Result<Link, &'static str> {
+    let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
     let link = Link { chat: text("sessionId"), cwd: text("cwd"), status: text("status") };
     if valid_chat_id(&link.chat) { Ok(link) } else { Err("Claude has not said which conversation this is") }
 }
@@ -3141,7 +3198,7 @@ fn restore_shape(app: &App) -> Vec<RestoredPane> {
             let agent = term.foreground_command().as_deref() == Some("claude");
             // The conversation id, while the process is still alive to be asked. After
             // the reboot there is nothing left to ask.
-            let link = term.foreground_pid().filter(|_| agent).and_then(|p| link(p, &cwd).ok());
+            let link = app.link_of(term).ok().filter(|_| agent);
             // Reopen where Claude ran. `--resume` looks a conversation up by folder, so the terminal's
             // own folder finds nothing after `cd project && claude`.
             if let Some(l) = link.as_ref().filter(|l| std::path::Path::new(&l.cwd).is_dir()) {

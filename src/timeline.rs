@@ -990,59 +990,234 @@ pub fn rows_json(rows: &[Row]) -> Vec<Value> {
 /// expecting the first will bind a stranger's conversation to their pane and have no way to know.
 /// The caller says which one it handed over; only the picker can say it out loud.
 pub fn candidates(cwd: Option<&str>, limit: usize) -> (Vec<serde_json::Value>, bool) {
-    let Some(home) = crate::sys::paths::home_dir() else { return (Vec::new(), cwd.is_none()) };
-    let root = home.join(".claude").join("projects");
     let want = cwd.map(crate::conv::project_slug);
+    let mut found = conversations(want.as_deref(), limit);
+    found.retain(|c| !c.left);
+    // WIDENED, AND SAID SO. When nothing matches, everything is still a choosable list and an empty
+    // one is a dead end, but only the reader can tell a stranger's conversation from theirs.
+    if found.is_empty() && want.is_some() {
+        return (candidates(None, limit).0, false);
+    }
+    (found.iter().map(|c| c.json("")).collect(), want.is_some())
+}
 
-    let mut found: Vec<(u64, std::path::PathBuf, String)> = Vec::new();
-    for dir in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-        let dname = dir.file_name().to_string_lossy().to_string();
-        // Same directory first. When nothing matches — a conversation started elsewhere and
-        // `cd`-ed, a slug we cannot reproduce — fall back to everything rather than to an empty
-        // list, because a wrong-looking list is still a choosable list and an empty one is a dead
-        // end wearing an explanation.
-        if let Some(w) = &want {
-            if &dname != w {
-                continue;
-            }
+/// A saved conversation a person had with Claude.
+pub(crate) struct Saved {
+    chat: String,
+    path: std::path::PathBuf,
+    /// Claude's name for the folder, which cannot be turned back into a path.
+    dir: String,
+    cwd: String,
+    mtime: u64,
+    /// It carried on in another file. Not one to offer, unless Claude is still running it: a
+    /// conversation can come back and say nothing new.
+    left: bool,
+    /// It carried on under this id, and nothing has been said there yet: this is still its file.
+    next: Option<String>,
+}
+
+impl Saved {
+    fn json(&self, why: &str) -> serde_json::Value {
+        serde_json::json!({
+            "chat": self.chat, "title": title_of(&self.path), "dir": self.dir, "mtime": self.mtime,
+            "cwd": self.cwd, "why": why,
+        })
+    }
+}
+
+/// Saved conversations, newest first, in one of Claude's folders or in all of them.
+fn conversations(only: Option<&str>, limit: usize) -> Vec<Saved> {
+    let Some(home) = crate::sys::paths::home_dir() else { return Vec::new() };
+    conversations_in(&home.join(".claude").join("projects"), only, limit)
+}
+
+pub(crate) fn conversations_in(root: &std::path::Path, only: Option<&str>, limit: usize) -> Vec<Saved> {
+    let mut files: Vec<(u64, std::path::PathBuf, String)> = Vec::new();
+    for dir in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = dir.file_name().to_string_lossy().to_string();
+        if only.is_some_and(|o| o != name) {
+            continue;
         }
         for f in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
             let path = f.path();
             if path.extension().and_then(|x| x.to_str()) != Some("jsonl") {
                 continue;
             }
-            let mtime = std::fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .ok()
+            let mtime = f.metadata().and_then(|m| m.modified()).ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            found.push((mtime, path, dname.clone()));
+                .map_or(0, |d| d.as_secs());
+            files.push((mtime, path, name.clone()));
         }
     }
-    // WIDENED, AND SAID SO. The fallback is still right — a wrong-looking list is choosable and an
-    // empty one is a dead end wearing an explanation — but it is no longer silent, because the
-    // reader is the only one who can tell a stranger's conversation from theirs.
-    if found.is_empty() && want.is_some() {
-        return (candidates(None, limit).0, false);
-    }
-
-    found.sort_by(|a, b| b.0.cmp(&a.0));
-    found.truncate(limit);
-    let list: Vec<serde_json::Value> = found
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files
         .into_iter()
-        .filter_map(|(mtime, path, dname)| {
-            let id = path.file_stem()?.to_string_lossy().to_string();
-            if !crate::session::valid_chat_id(&id) {
-                return None;
-            }
-            serde_json::json!({
-                "chat": id, "title": title_of(&path), "dir": dname, "mtime": mtime,
-            })
-            .into()
+        .filter_map(|(mtime, path, dir)| {
+            let chat = path.file_stem()?.to_string_lossy().to_string();
+            let (cwd, moved) = crate::session::valid_chat_id(&chat).then(|| real_chat(&path))??;
+            let written = |id: &String| {
+                let file = format!("{id}.jsonl");
+                std::fs::read_dir(root).into_iter().flatten().flatten().any(|d| d.path().join(&file).is_file())
+            };
+            let left = moved.as_ref().is_some_and(written);
+            Some(Saved { chat, path, dir, cwd, mtime, left, next: moved.filter(|_| !left) })
+        })
+        .take(limit)
+        .collect()
+}
+
+/// The folder a conversation ran in and the one it carried on as, or `None` when it is not one a
+/// person had.
+///
+/// Most saved files are not. On the machine this was measured on, 676 of 692 were `claude -p`
+/// calls, many of them Mars's own, holding copies of the very screens being matched.
+fn real_chat(path: &std::path::Path) -> Option<(String, Option<String>)> {
+    use std::io::BufRead;
+    // A resumed conversation opens with a summary that can run to hundreds of kilobytes.
+    const HEAD: u64 = 512 * 1024;
+    let file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut cwd = String::new();
+    for line in std::io::BufReader::new(std::io::Read::take(file, HEAD)).split(b'\n').map_while(Result::ok) {
+        let line = String::from_utf8_lossy(&line);
+        if !line.contains("\"entrypoint\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let Some(entry) = v["entrypoint"].as_str() else { continue };
+        if entry == "sdk-cli" {
+            return None;
+        }
+        cwd = v["cwd"].as_str().unwrap_or("").to_string();
+        break;
+    }
+    // Sent to the background, a conversation carries on in a new file and leaves this copy behind.
+    // Words after that mark mean it came back here.
+    let (mut said, mut moved) = (false, None);
+    for line in tail_text(path, 64 * 1024).lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        match v["type"].as_str() {
+            Some("user" | "assistant") => (said, moved) = (true, None),
+            Some("continued-in") => moved = v["continuedInSessionId"].as_str().map(str::to_string),
+            _ => {}
+        }
+    }
+    let empty = !said && len <= 64 * 1024;
+    (!empty).then_some((cwd, moved))
+}
+
+fn tail_text(path: &std::path::Path, window: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut buf = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let _ = f.seek(SeekFrom::Start(len.saturating_sub(window)));
+        let _ = f.take(window).read_to_end(&mut buf);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// What a terminal says about itself, for `ranked`.
+pub struct Clues<'a> {
+    pub cwd: &'a str,
+    pub screen: &'a [String],
+    /// Conversations other terminals are known to hold.
+    pub open: &'a [String],
+    /// Each conversation Claude is running, and whether a terminal shows it.
+    pub running: std::collections::HashMap<String, bool>,
+}
+
+/// Every conversation a person had here, the likeliest for this terminal first, each with why.
+///
+/// It orders and never decides. Measured on real sessions, the newest nearby was the right one about
+/// nine times in ten: good enough to put first, not to link without asking.
+pub fn ranked(clues: &Clues) -> Vec<serde_json::Value> {
+    rank(conversations(None, 200), clues)
+}
+
+pub(crate) fn rank(mut all: Vec<Saved>, clues: &Clues) -> Vec<serde_json::Value> {
+    all.retain(|c| !c.left || clues.running.contains_key(&c.chat));
+    for c in &mut all {
+        if let Some(next) = c.next.take().filter(|n| clues.running.contains_key(n)) {
+            c.chat = next;
+        }
+    }
+    let hits = screen_hits(&all, clues.screen);
+    let mut rows: Vec<(u8, &Saved, &str)> = all
+        .iter()
+        .zip(hits)
+        .map(|(c, hits)| {
+            let open = clues.open.contains(&c.chat);
+            let here = c.cwd == clues.cwd;
+            let near = here || nearby(clues.cwd, &c.cwd);
+            // One matching line is chance: two conversations often share one.
+            let (tier, why) = match clues.running.get(&c.chat) {
+                _ if hits >= 2 && !open => (0, "Matches this screen"),
+                _ if open => (4, "Open in another terminal"),
+                Some(true) if near => (1, "On a screen now"),
+                Some(_) => (if near { 2 } else { 3 }, "Running now"),
+                None if here => (2, "In this folder"),
+                None if near => (2, "In a nearby folder"),
+                None => (3, ""),
+            };
+            (tier, c, why)
         })
         .collect();
-    (list, want.is_some())
+    rows.sort_by_key(|(tier, c, _)| (*tier, std::cmp::Reverse(c.mtime)));
+    rows.into_iter().map(|(_, c, why)| c.json(why)).collect()
+}
+
+/// One folder up and three down from there. Not from the home folder, which would be everywhere.
+fn nearby(from: &str, to: &str) -> bool {
+    let home = crate::sys::paths::home_dir();
+    let Some(root) = std::path::Path::new(from).parent() else { return false };
+    let root = if root.parent().is_none() || home.as_deref().is_some_and(|h| h.starts_with(root)) {
+        std::path::Path::new(from)
+    } else {
+        root
+    };
+    std::path::Path::new(to).strip_prefix(root).is_ok_and(|rest| rest.components().count() <= 3)
+}
+
+/// What the person and Claude said, without what tools printed: an agent that reads another's
+/// terminal has that whole screen in its own transcript, and would match it better than its owner.
+fn said(tail: &str) -> String {
+    let mut out = String::new();
+    for l in tail.lines().filter(|l| l.contains("\"type\":\"user\"") || l.contains("\"type\":\"assistant\"")) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else { continue };
+        let content = &v["message"]["content"];
+        let blocks = content.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str());
+        for text in content.as_str().into_iter().chain(blocks) {
+            out.push_str(text);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// How many lines on the screen are found in each conversation and in no other.
+fn screen_hits(all: &[Saved], screen: &[String]) -> Vec<usize> {
+    let plain = |s: &str| {
+        let words: String = s.chars()
+            .map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { ' ' })
+            .collect();
+        words.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let mut lines: Vec<String> = screen.iter().map(|l| plain(l)).filter(|l| l.len() >= 24).collect();
+    lines.sort();
+    lines.dedup();
+    let mut hits = vec![0; all.len()];
+    if lines.is_empty() {
+        return hits;
+    }
+    let texts: Vec<String> = all.iter().take(40).map(|c| plain(&said(&tail_text(&c.path, 1024 * 1024)))).collect();
+    for l in &lines {
+        let mut found = texts.iter().enumerate().filter(|(_, t)| t.contains(l.as_str())).map(|(i, _)| i);
+        if let (Some(i), None) = (found.next(), found.next()) {
+            hits[i] += 1;
+        }
+    }
+    hits
 }
 
 /// WHICH conversation a pane is showing: the project it belongs to, and its name.
@@ -1080,17 +1255,9 @@ pub fn identity_of(chat: &str) -> Option<(String, String)> {
 /// came last. The tail is the same single `read` the head cost, and a file shorter than the window
 /// is read whole.
 pub(crate) fn title_of(path: &std::path::Path) -> String {
-    use std::io::{Read, Seek, SeekFrom};
-    const WINDOW: u64 = 64 * 1024;
-    let mut buf = Vec::new();
-    if let Ok(mut f) = std::fs::File::open(path) {
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        let _ = f.seek(SeekFrom::Start(len.saturating_sub(WINDOW)));
-        let _ = f.take(WINDOW).read_to_end(&mut buf);
-    }
     // Seeking to a byte offset lands mid-line unless we are at the start of the file; that first
     // partial line fails to parse and is skipped, which is all the trimming it needs.
-    let tail = String::from_utf8_lossy(&buf);
+    let tail = tail_text(path, 64 * 1024);
     let (mut title, mut set_by_hand) = (String::new(), false);
     for line in tail.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };

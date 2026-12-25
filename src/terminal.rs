@@ -210,6 +210,9 @@ pub struct Term {
     /// anything that addresses a pane in the running daemon keys on the handle. Conflating the two
     /// is what let a reboot attach one workspace's summary to another.
     pub wid: String,
+    /// The conversation a person said this pane shows, and the process it was said about. Checked
+    /// against Claude's live records on every use; see `session::link`.
+    pub picked: Option<(i32, String)>,
     /// The shell has exited; the pane shows a notice until the user closes it.
     pub exited: bool,
     typed: TypedLine,
@@ -440,6 +443,7 @@ pub fn spawn(
         // directory; the directory is there so a human reading `~/.mars` can tell which workspace
         // a file belongs to without cross-referencing anything.
         wid: new_wid(spawn_cwd.as_deref()),
+        picked: None,
         exited: false,
         typed: TypedLine::default(),
         spawn_cwd,

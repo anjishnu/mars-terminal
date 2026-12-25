@@ -8557,7 +8557,7 @@ fi
                 v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
                 std::fs::write(dir.join(format!("{pid}.json")), v.to_string()).unwrap();
             };
-            let ask = |line: &str| session::link_in(&dir, window, "/w", || line.to_string());
+            let ask = |line: &str| session::link_in(&dir, window, "/w", None, || line.to_string());
             let chat = |line: &str| ask(line).map(|l| l.chat);
 
             put(window, serde_json::json!({ "sessionId": "old" }));
@@ -8579,6 +8579,15 @@ fi
             assert!(chat("claude agents").is_err(), "the list is not a conversation");
             assert_eq!(chat("tmux attach j1"), Err(session::NOT_CLAUDE), "only Claude's own attach counts");
 
+            // A person's pick counts only while Claude has that conversation on a screen.
+            let pick = |c: &str| session::link_in(&dir, window, "/w", Some(c), || "claude agents".into()).map(|l| l.chat);
+            assert_eq!(pick("real").as_deref(), Ok("real"));
+            assert!(pick("gone").is_err(), "nothing is running it");
+            put(bg, serde_json::json!({ "sessionId": "real", "jobId": "j1", "unwatched": true }));
+            assert!(pick("real").is_err(), "the terminal has moved on");
+            put(bg, serde_json::json!({ "sessionId": "real" }));
+            assert!(pick("real").is_err(), "another terminal's own conversation cannot be claimed");
+
             // Left behind by a dead process whose pid was reused.
             put(window, serde_json::json!({ "sessionId": "old", "procStart": "Mon Jan  1 00:00:00 2001" }));
             assert!(ask("claude").is_err(), "a stale record must not answer for a live process");
@@ -8592,6 +8601,69 @@ fi
             other.kill().ok();
             other.wait().ok();
             std::fs::remove_dir_all(&dir).ok();
+        }
+        // THE PICKER: only what a person said to Claude, likeliest first, each with its reason.
+        #[cfg(feature = "web")]
+        {
+            let root = std::env::temp_dir().join(format!("mars-pick-{}", std::process::id()));
+            let save = |chat: &str, cwd: &str, entry: &str, body: &str, age: u64| {
+                let dir = root.join(crate::conv::project_slug(cwd));
+                std::fs::create_dir_all(&dir).unwrap();
+                let file = dir.join(format!("{chat}.jsonl"));
+                std::fs::write(&file, format!("{{\"entrypoint\":\"{entry}\",\"cwd\":\"{cwd}\"}}\n{body}\n")).unwrap();
+                let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+                std::fs::File::options().write(true).open(&file).unwrap().set_modified(at).unwrap();
+            };
+            let said = |t: &str| format!(r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{t}"}}]}}}}"#);
+            let left = |to: &str| format!("{}\n{{\"type\":\"continued-in\",\"continuedInSessionId\":\"{to}\"}}", said("x"));
+            save("robot", "/w/research", "sdk-cli", &said("x"), 0);
+            save("empty", "/w/research", "cli", r#"{"type":"mode"}"#, 0);
+            save("moved", "/w/research", "cli", &left("near"), 0);
+            save("back", "/w/research", "cli", &format!("{}\n{}", left("near"), said("y")), 50);
+            save("unsent", "/w/research", "cli", &left("never-written"), 60);
+            save("near", "/w/research/burner", "cli", &said("x"), 10);
+            save("far", "/elsewhere/a", "cli", &said("Seven engines were tested\\nand every one of them failed the cold start"), 5);
+            save("open", "/w/research", "cli", &said("x"), 1);
+            let find = |screen: &[&str], running: &[(&str, bool)]| -> Vec<(String, String)> {
+                let screen: Vec<String> = screen.iter().map(|s| s.to_string()).collect();
+                let clues = timeline::Clues {
+                    cwd: "/w/research",
+                    screen: &screen,
+                    open: &["open".to_string()],
+                    running: running.iter().map(|(c, on)| (c.to_string(), *on)).collect(),
+                };
+                timeline::rank(timeline::conversations_in(&root, None, 50), &clues)
+                    .iter()
+                    .map(|r| (r["chat"].as_str().unwrap().into(), r["why"].as_str().unwrap().into()))
+                    .collect()
+            };
+            let order = |f: &[(String, String)]| f.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>().join(" ");
+            let plain = find(&[], &[]);
+            assert_eq!(order(&plain), "near back unsent far open",
+                "no robots, no empty ones, no copy left behind; nearby before far, taken last: {plain:?}");
+            assert_eq!((plain[0].1.as_str(), plain[1].1.as_str()), ("In a nearby folder", "In this folder"));
+            let shown = find(&[], &[("back", true), ("far", true)]);
+            assert_eq!(order(&shown), "back near unsent far open", "on a screen and nearby comes first: {shown:?}");
+            assert!(order(&find(&[], &[("moved", true)])).starts_with("moved "), "never hide one that is running");
+            save("reader", "/w/research", "cli", concat!(
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"reading it"}]}}"#, "\n",
+                r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"Seven engines were tested and every one of them failed the cold start 6s auto mode on shift tab to cycle"}]}}"#), 70);
+            let read = find(&["Seven engines were tested", "every one of them failed the", "6s auto mode on shift tab to cycle"], &[]);
+            assert_eq!(read[0].0, "far", "an agent that read the screen is not its owner: {read:?}");
+            std::fs::remove_file(root.join(crate::conv::project_slug("/w/research")).join("reader.jsonl")).unwrap();
+            let sent = find(&[], &[("never-written", true)]);
+            assert_eq!(order(&sent), "never-written near back far open",
+                "sent to the background and silent since, it is offered by the id it runs under: {sent:?}");
+            let jobs = root.join("jobs").join("moved-on");
+            std::fs::create_dir_all(&jobs).unwrap();
+            std::fs::write(jobs.join("state.json"), r#"{"sessionId":"moved-on-1","movedFromSessionId":"unsent"}"#).unwrap();
+            assert_eq!(crate::conv::moved_from(&root, "moved-on-1").as_deref(), Some("unsent"));
+            assert_eq!(crate::conv::moved_from(&root, "moved-on-2"), None, "another conversation's job");
+            let one = find(&["⏺ Seven engines were tested, and"], &[]);
+            assert_eq!(order(&one), "near back unsent far open", "one matching line is chance");
+            let two = find(&["⏺ Seven engines were tested", "  and every one of them failed the"], &[]);
+            assert_eq!(two[0], ("far".to_string(), "Matches this screen".to_string()), "two are not: {two:?}");
+            std::fs::remove_dir_all(&root).ok();
         }
         // THE DOT. `timeline.rs` mapped `/` and left `.` alone, so any dotted path matched no
         // directory, and the candidate list widened to every conversation on the machine.
