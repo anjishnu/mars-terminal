@@ -1509,8 +1509,7 @@ pub fn server_main(name: &str, file: Option<String>) -> Result<()> {
     // narrowing it. An external process can only paste `cd` over the socket and hope the shell is
     // listening yet; `nudge_manager` already records what that costs — "the command would be typed
     // into a terminal that is not reading yet and silently vanish". Worse, a swallowed `cd` that is
-    // followed by a landed `claude --continue` resumes a DIFFERENT project's conversation, because
-    // `--continue` picks by directory. A plausible wrong answer, silently.
+    // followed by a landed `claude --resume` looks the conversation up in the WRONG folder.
     //
     // In here neither can happen: a cwd is a spawn argument, so the pane is born in the right
     // place and nothing is typed at all; and `Term::send_bytes` already queues behind the prompt
@@ -1539,6 +1538,15 @@ pub fn server_main(name: &str, file: Option<String>) -> Result<()> {
                 }
             }
             app.clear_startup_cwd();
+            let lost = panes.iter().zip(&plan).filter(|(p, s)| p.agent && **s == AgentStart::Bare).count();
+            if lost > 0 {
+                app.notices.push(crate::app::Notice {
+                    text: format!(
+                        "{lost} agent(s) not reopened: Mars can't tell which conversation. `claude --resume` lists them."
+                    ),
+                    kind: crate::app::NoticeKind::Info,
+                });
+            }
             // The manifest just consumed becomes read-only until its promise is delivered —
             // see `restore_hold` for the release conditions. Only panes that will actually START
             // an agent are promised: counting a pane we deliberately left bare would hold the
@@ -1847,6 +1855,7 @@ pub fn server_main(name: &str, file: Option<String>) -> Result<()> {
             }
             Ok(SrvEvent::Kill) => {
                 app.autosave();
+                save_shape(&mut app); // a reboot must not reopen what was on screen a minute ago
                 app.quit_reason.get_or_insert_with(|| "kill frame (mars kill / reboot)".into());
                 app.should_quit = true; // forced: `mars kill` skips the dirty guard
             }
@@ -2088,15 +2097,7 @@ pub fn server_main(name: &str, file: Option<String>) -> Result<()> {
             app.tabs.iter().filter(|t| !t.hidden).map(|t| (t.id, t.name.clone())).collect();
         if shape_sig != last_shape_sig {
             last_shape_sig = shape_sig;
-            let shape = restore_shape(&app);
-            let agents_now = shape.iter().filter(|p| p.agent).count();
-            // The same hold the tick honours: while a restore is still bringing agents back, the
-            // manifest being restored FROM must not be replaced by a picture of the attempt.
-            if !restore_hold(&mut app.restore_promise, agents_now, crate::worklog::now_secs()) {
-                if let Some(n) = app.session_name.as_deref() {
-                    write_restore(n, &shape);
-                }
-            }
+            save_shape(&mut app);
         }
 
         // Refresh ~/.mars/manager. Deliberately fed from `mobile_board_json()` — the exact
@@ -2184,13 +2185,7 @@ pub fn server_main(name: &str, file: Option<String>) -> Result<()> {
                 // The session's shape, refreshed on the same tick as the snapshot. A reboot reads
                 // this to come back as itself; writing it here rather than on shutdown means a
                 // daemon that is killed outright still leaves one behind.
-                let shape = restore_shape(&app);
-                let agents_now = shape.iter().filter(|p| p.agent).count();
-                if !restore_hold(&mut app.restore_promise, agents_now, now) {
-                    if let Some(n) = app.session_name.as_deref() {
-                        crate::session::write_restore(n, &shape);
-                    }
-                }
+                save_shape(&mut app);
                 let output = serde_json::Value::Object(out);
                 let _ = crate::manager::tick_session(
                     &origin,
@@ -3012,43 +3007,6 @@ pub fn restore_path(name: &str) -> Option<std::path::PathBuf> {
     crate::manager::existing_session_dir_pub(name).map(|d| d.join("restore.json"))
 }
 
-/// Which Claude Code conversation is running under this pid, if any.
-///
-/// Claude Code writes `~/.claude/sessions/<pid>.json` for every live session, holding its
-/// `sessionId`. A pane's foreground process group leader IS that pid, so this turns "an agent is
-/// running here" into "and it is exactly this conversation".
-///
-/// That distinction is the difference between `--continue` and `--resume`. `--continue` reopens
-/// the most recent conversation IN A DIRECTORY, which is only the right one by luck: this session
-/// is keyed to `Mars-Mission` while its panes restore into `Mars-Mission/mars-terminal`, so a
-/// reboot would have resumed something else entirely and looked like it worked.
-/// The daemon is the only process that can answer this — it holds the pane's pid.
-pub fn claude_session_of_pub(pid: i32, cwd: &str) -> Option<String> {
-    claude_session_of(pid, cwd)
-}
-
-/// Does this conversation belong to the pane asking about it?
-///
-/// **Nothing on the path from a pane to a transcript used to ask.** Discovery handed back whatever
-/// id the process table produced, restore wrote it down, and the reader rendered it — so a pane
-/// could hold a real transcript of somebody else's work, which from the outside is
-/// indistinguishable from a pane that has stopped updating.
-///
-/// Rejects only on POSITIVE disagreement. A conversation Claude Code has not filed yet cannot
-/// disagree with anything, and refusing it would put a picker in front of every agent pane during
-/// the seconds before its first write. Absence of evidence is not evidence here; a directory that
-/// says a different name is.
-pub(crate) fn conversation_belongs(id: &str, recorded_cwd: Option<&str>, pane_cwd: &str) -> bool {
-    let want = crate::conv::project_slug(pane_cwd);
-    // The session file records the cwd itself, which is cheaper and available before the
-    // transcript exists.
-    if let Some(c) = recorded_cwd.filter(|c| !c.is_empty()) {
-        return crate::conv::project_slug(c) == want;
-    }
-    // The roster carries no cwd worth trusting — see below — so ask Claude Code's own filing.
-    crate::conv::transcript_dir(id).is_none_or(|d| d == want)
-}
-
 /// Did the process now holding `pid` write this session file? Compares start times: the file has
 /// its writer's as `ps` prints it in UTC, or as clock ticks where Claude Code read `/proc`.
 fn wrote_by(pid: i32, file: &serde_json::Value) -> bool {
@@ -3081,69 +3039,84 @@ fn wrote_by(pid: i32, file: &serde_json::Value) -> bool {
     same
 }
 
-/// Claude Code's own record of this process: `idle`, `busy`, and a few it adds over time.
-pub fn claude_status(pid: i32) -> Option<String> {
-    let file = crate::sys::paths::home_dir()?.join(".claude").join("sessions").join(format!("{pid}.json"));
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
-    Some(v["status"].as_str().unwrap_or("").to_string())
+/// The conversation a terminal is showing, from Claude Code's own live records.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Link {
+    pub chat: String,
+    /// Where Claude runs, which is where `--resume` finds it. Not always where the terminal opened.
+    pub cwd: String,
+    /// `idle`, `busy`, and a few it adds over time.
+    pub status: String,
 }
 
-/// `cwd` is the pane's own directory, and every id below is checked against it before it is
-/// returned — a pid alone cannot say whether the conversation it names is this pane's.
-fn claude_session_of(pid: i32, cwd: &str) -> Option<String> {
-    let home = crate::sys::paths::home_dir()?;
+/// `link`'s answer for any other program.
+pub const NOT_CLAUDE: &str = "Claude is not running here";
 
-    // Two sources, because neither is complete on its own. Measured on this machine: of five live
-    // `claude` processes, only two had a `sessions/<pid>.json`, while the daemon roster carried
-    // ids for pids that file was missing. Checking one and trusting it would silently fall back to
-    // `--continue` for the rest, which is the wrong-conversation risk this exists to remove.
-    let direct = home.join(".claude").join("sessions").join(format!("{pid}.json"));
-    if let Some(v) = std::fs::read_to_string(&direct).ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-    {
-        if let Some(id) = v["sessionId"].as_str().filter(|s| !s.is_empty()) {
-            // FAIL CLOSED. A pid is reused, so a file left behind by another project's session can
-            // answer to this one. Returning `None` puts the picker in front of the reader, which is
-            // the honest answer to "we cannot tell", and one they can correct once.
-            //
-            // A different folder is not disagreement by itself: `cd project && claude` is how
-            // people start it. What settles it is whether this process is the one that wrote the
-            // file, and the file records when its writer started.
-            return (conversation_belongs(id, v["cwd"].as_str(), cwd) || wrote_by(pid, &v))
-                .then(|| id.to_string());
-        }
-    }
+/// Which conversation is the `claude` at `pid` showing? The one place that decides, for the board,
+/// the phone and restart alike. It follows ids and never searches: an `Err` says why there is no
+/// answer, and every caller must treat that as "ask", not as leave to guess.
+pub fn link(pid: i32, pane_cwd: &str) -> std::result::Result<Link, &'static str> {
+    let dir = crate::sys::paths::home_dir().ok_or("No home folder")?.join(".claude").join("sessions");
+    link_in(&dir, pid, pane_cwd, || {
+        let ps = std::process::Command::new("ps").args(["-o", "command=", "-p", &pid.to_string()]).output();
+        ps.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+    })
+}
 
-    // The roster records the same thing per worker, and reaches processes the file above does not.
-    // Only the id is taken from it — its `cwd` disagrees with the session file for the very
-    // conversation this was written in, so it is not a field to rely on.
-    let roster: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(home.join(".claude").join("daemon").join("roster.json")).ok()?,
-    ).ok()?;
-    let want = pid.to_string();
-    fn find(v: &serde_json::Value, want: &str) -> Option<String> {
-        match v {
-            serde_json::Value::Object(m) => {
-                let matches = m.get("pid").map(|p| match p {
-                    serde_json::Value::String(s) => s == want,
-                    serde_json::Value::Number(n) => n.to_string() == want,
-                    _ => false,
-                }).unwrap_or(false);
-                if matches {
-                    if let Some(id) = m.get("sessionId").and_then(|x| x.as_str()) {
-                        if !id.is_empty() {
-                            return Some(id.to_string());
-                        }
-                    }
+pub(crate) fn link_in(
+    dir: &std::path::Path,
+    pid: i32,
+    pane_cwd: &str,
+    command: impl FnOnce() -> String,
+) -> std::result::Result<Link, &'static str> {
+    let read = |p: std::path::PathBuf| -> Option<serde_json::Value> {
+        serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+    };
+    // A pid is reused, so a record left behind by a dead process can answer for a live one. Its
+    // writer's start time settles that. The folder is only for a Claude too old to record one.
+    let live = |v: &serde_json::Value| match v["procStart"].as_str() {
+        Some(_) => v["pid"].as_i64().is_some_and(|p| wrote_by(p as i32, v)),
+        None => v["cwd"].as_str().is_some_and(|c| c.trim_end_matches('/') == pane_cwd.trim_end_matches('/')),
+    };
+    let window = read(dir.join(format!("{pid}.json"))).filter(|v| v["pid"].as_i64() == Some(pid as i64) && live(v));
+    // A conversation sent to the background runs in another process, under a job id. The window that
+    // sent it keeps its own, now stale, conversation and names the job. `claude attach <job>` writes
+    // no record at all, and its command line names the job; it becomes `claude agents` on leaving.
+    let job = match &window {
+        Some(w) => w["parkedJobId"].as_str().map(str::to_string),
+        None => {
+            let line = command();
+            let words: Vec<&str> = line.split_whitespace().collect();
+            match words[..] {
+                [p, "attach", job, ..] if crate::terminal::Term::command_name(p) == "claude" => Some(job.to_string()),
+                [p, ..] if crate::terminal::Term::command_name(p) == "claude" => {
+                    return Err("Claude has not said which conversation this is")
                 }
-                m.values().find_map(|x| find(x, want))
+                _ => return Err(NOT_CLAUDE),
             }
-            serde_json::Value::Array(a) => a.iter().find_map(|x| find(x, want)),
-            _ => None,
         }
-    }
-    let id = find(&roster, &want)?;
-    conversation_belongs(&id, None, cwd).then_some(id)
+    };
+    let found = match job {
+        None => window,
+        Some(job) => {
+            let shown = std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| read(e.path()))
+                .find(|v| v["jobId"].as_str() == Some(job.as_str()) && live(v))
+                .ok_or("Its background conversation is not running")?;
+            // The window names what it SENT to the background, not what it shows now: open another
+            // conversation there and the name stays. Claude marks one no terminal is showing.
+            if shown["unwatched"].as_bool() == Some(true) {
+                return Err("Its background conversation is not the one on screen");
+            }
+            Some(shown)
+        }
+    };
+    let text = |k: &str| found.as_ref().and_then(|v| v[k].as_str()).unwrap_or("").to_string();
+    let link = Link { chat: text("sessionId"), cwd: text("cwd"), status: text("status") };
+    if valid_chat_id(&link.chat) { Ok(link) } else { Err("Claude has not said which conversation this is") }
 }
 
 /// The session's shape right now: one entry per visible terminal workspace, in tab order.
@@ -3161,16 +3134,20 @@ fn restore_shape(app: &App) -> Vec<RestoredPane> {
             let crate::pane::PaneContent::Terminal(tid) =
                 app.panes.get(&pid)?.content else { return None };
             let term = app.terms.get(&tid)?;
-            let cwd = term.spawn_cwd.as_ref()?.display().to_string();
+            let mut cwd = term.spawn_cwd.as_ref()?.display().to_string();
             // Was a coding agent running here? Ask the process table for the pane's
             // foreground command — `last_command` only knows what MARS typed, so a
             // `claude` the engineer started by hand is invisible to it.
             let agent = term.foreground_command().as_deref() == Some("claude");
             // The conversation id, while the process is still alive to be asked. After
             // the reboot there is nothing left to ask.
-            let chat = agent
-                .then(|| term.foreground_pid().and_then(|p| claude_session_of(p, &cwd)))
-                .flatten();
+            let link = term.foreground_pid().filter(|_| agent).and_then(|p| link(p, &cwd).ok());
+            // Reopen where Claude ran. `--resume` looks a conversation up by folder, so the terminal's
+            // own folder finds nothing after `cd project && claude`.
+            if let Some(l) = link.as_ref().filter(|l| std::path::Path::new(&l.cwd).is_dir()) {
+                cwd = l.cwd.clone();
+            }
+            let chat = link.map(|l| l.chat);
             // Only a name a PERSON set. `settle()` marks a tab as manually named —
             // the same flag that stops auto-naming from overwriting it here — so the
             // two agree about what "named" means instead of guessing from the string.
@@ -3179,6 +3156,18 @@ fn restore_shape(app: &App) -> Vec<RestoredPane> {
             Some(RestoredPane { wid: term.wid.clone(), cwd, agent, chat, name })
         })
         .collect()
+}
+
+/// Write the session's shape down, unless a restore is still using the last one.
+fn save_shape(app: &mut App) {
+    let shape = restore_shape(app);
+    // Back means its conversation is known again, not only that something called `claude` runs.
+    let back = shape.iter().filter(|p| p.chat.is_some()).count();
+    if !restore_hold(&mut app.restore_promise, back, crate::worklog::now_secs()) {
+        if let Some(n) = app.session_name.as_deref() {
+            write_restore(n, &shape);
+        }
+    }
 }
 
 /// Whether the restore manifest is still read-only: a reboot promised `want` agent panes and
@@ -3274,64 +3263,27 @@ pub fn live_session_name(v: &str) -> String {
 pub enum AgentStart {
     /// The conversation is known by id — the only outcome that restores the RIGHT one.
     Resume(String),
-    /// No id, but nothing else in this directory is claiming `--continue`, so the most recent
-    /// conversation here is a fair guess.
-    Continue,
     /// A shell, and no agent line at all.
     Bare,
 }
 
 /// Decide, for the whole manifest at once, how each agent pane comes back.
 ///
-/// `--continue` resumes the most recent conversation IN A DIRECTORY, which is fine for one pane
-/// and actively wrong for several: three panes in the same repo all resumed the SAME conversation,
-/// so a reboot produced three copies of one thread and lost the other two. That is worse than not
-/// restoring them — a bare shell is obviously empty, whereas a confidently wrong conversation
-/// looks like it worked and is discovered much later.
-///
-/// So `--continue` is rationed: at most one per directory, and only where no id was captured.
-/// Panes with a real id are unaffected and never consume the ration.
+/// By id or not at all. `claude --continue` reopens the most recent conversation in a folder, which
+/// is the right one only by luck, and a wrong conversation looks exactly like a right one. A bare
+/// shell is obviously empty.
 pub fn restore_plan(panes: &[RestoredPane]) -> Vec<AgentStart> {
-    let mut spent: Vec<&str> = Vec::new();
     let mut claimed: Vec<&str> = Vec::new();
-    // Directories where some pane resumes a KNOWN conversation. No guess may be spent there.
-    //
-    // `--continue` picks the most recent conversation in a directory — and the one another pane is
-    // about to resume by id becomes exactly that, the moment it is resumed. So the guess lands on
-    // the conversation already open in the pane beside it. Observed on a real reboot: two panes
-    // came back holding one conversation, which is the duplicate the ration was meant to stop,
-    // arriving through the other door.
-    let resumed_dirs: Vec<&str> = panes
-        .iter()
-        .filter(|p| p.agent && p.chat.as_deref().is_some_and(valid_chat_id))
-        .map(|p| p.cwd.as_str())
-        .collect();
     panes
         .iter()
-        .map(|p| {
-            let (cwd, chat) = (&p.cwd, &p.chat);
-            if !p.agent {
-                return AgentStart::Bare;
+        .map(|p| match p.chat.as_deref().filter(|s| p.agent && valid_chat_id(s)) {
+            // An id can be recorded against two panes. The first keeps it: resuming both would open
+            // one thread twice.
+            Some(id) if !claimed.contains(&id) => {
+                claimed.push(id);
+                AgentStart::Resume(id.to_string())
             }
-            // An id can be recorded against two panes — the live manifest on this machine has
-            // exactly that, one conversation claimed by two of four agent panes. Resuming both
-            // reopens one thread twice, which is the same wrong outcome the ration below exists
-            // to prevent, reached through a different door. First claimant keeps it; the rest are
-            // treated as having no id at all.
-            if let Some(id) = chat.as_deref().filter(|s| valid_chat_id(s)) {
-                if !claimed.iter().any(|c| *c == id) {
-                    claimed.push(id);
-                    return AgentStart::Resume(id.to_string());
-                }
-            }
-            if spent.iter().any(|d| *d == cwd.as_str())
-                || resumed_dirs.iter().any(|d| *d == cwd.as_str())
-            {
-                AgentStart::Bare
-            } else {
-                spent.push(cwd.as_str());
-                AgentStart::Continue
-            }
+            _ => AgentStart::Bare,
         })
         .collect()
 }
@@ -3370,9 +3322,7 @@ pub fn read_restore(name: &str) -> Vec<RestoredPane> {
                 },
                 cwd,
                 agent: p["agent"].as_bool().unwrap_or(false),
-                // A rejected id degrades to `--continue`, which restores by directory: the
-                // documented fallback for a pane whose id was never captured, and the right
-                // landing place for one whose id cannot be trusted.
+                // A rejected id is no id: that pane comes back as a shell.
                 chat: p["chat"].as_str().filter(|s| {
                     let ok = valid_chat_id(s);
                     if !ok {
@@ -3414,43 +3364,6 @@ pub fn reboot_main(name_arg: Option<String>) -> Result<()> {
             if live.is_empty() { "(none)".into() } else { live.join(", ") }
         );
     }
-    // The new daemon restores its own workspaces from this manifest at boot — see the
-    // MARS_OPEN_TERMINAL branch in `server_main`. Read here only to say what is about to happen,
-    // and to be honest when there is nothing to restore.
-    let panes = read_restore(&name);
-    if panes.is_empty() {
-        println!(
-            "rebooting '{name}' — no saved layout, so it comes back as a bare shell.\n\
-             (A session started before this feature has no manifest; the next reboot will have one.)"
-        );
-    } else {
-        // Say which agents come back as THEMSELVES and which do not. The failure this reports is
-        // silent by nature: a pane that resumes the wrong conversation looks identical to one
-        // that resumed the right one, and is noticed only when somebody reads it and finds
-        // somebody else's work.
-        let plan = restore_plan(&panes);
-        let exact = plan.iter().filter(|s| matches!(s, AgentStart::Resume(_))).count();
-        let guessed = plan.iter().filter(|s| **s == AgentStart::Continue).count();
-        let dropped = panes.iter().zip(plan.iter())
-            .filter(|(p, s)| p.agent && **s == AgentStart::Bare)
-            .count();
-        println!("rebooting '{name}' — {} workspace(s) to restore", panes.len());
-        if exact > 0 {
-            println!("  {exact} agent(s) resume their exact conversation");
-        }
-        if guessed > 0 {
-            println!("  {guessed} agent(s) had no conversation id — resuming the most recent one \
-                      in their directory");
-        }
-        if dropped > 0 {
-            println!(
-                "  {dropped} agent(s) come back as a bare shell: no id, and another pane in the \
-                 same directory is already resuming there.\n  Restoring them too would reopen \
-                 that same conversation, not theirs."
-            );
-        }
-    }
-
     // The bridge goes too — but ONLY when this session is the paired one. It is a separate
     // process running its own copy of the code, so leaving it up would upgrade the worker and
     // silently keep serving the phone from yesterday's build; the new daemon starts a fresh one
@@ -3470,6 +3383,36 @@ pub fn reboot_main(name_arg: Option<String>) -> Result<()> {
     // The old daemon takes its birth record with it; the same session must keep its place.
     let born = session_born(&name);
     kill_main(&name)?;
+    // The new daemon restores its own workspaces from this manifest at boot — see the
+    // MARS_OPEN_TERMINAL branch in `server_main`. Read only to say what is about to happen,
+    // and after the old one is gone, because it saves the layout on its way out.
+    let panes = read_restore(&name);
+    if panes.is_empty() {
+        println!(
+            "rebooting '{name}' — no saved layout, so it comes back as a bare shell.\n\
+             (A session started before this feature has no manifest; the next reboot will have one.)"
+        );
+    } else {
+        // Say which agents come back as THEMSELVES and which do not. The failure this reports is
+        // silent by nature: a pane that resumes the wrong conversation looks identical to one
+        // that resumed the right one, and is noticed only when somebody reads it and finds
+        // somebody else's work.
+        let plan = restore_plan(&panes);
+        let exact = plan.iter().filter(|s| matches!(s, AgentStart::Resume(_))).count();
+        let dropped = panes.iter().zip(plan.iter())
+            .filter(|(p, s)| p.agent && **s == AgentStart::Bare)
+            .count();
+        println!("rebooting '{name}' — {} workspace(s) to restore", panes.len());
+        if exact > 0 {
+            println!("  {exact} agent(s) resume their exact conversation");
+        }
+        if dropped > 0 {
+            println!(
+                "  {dropped} agent(s) come back as a plain shell: Mars has no conversation recorded \
+                 for them, or another\n  workspace is reopening it. Find theirs with `claude --resume`."
+            );
+        }
+    }
     spawn_daemon(&name, None)?;
     if let Some(ts) = born {
         set_session_born(&name, ts);

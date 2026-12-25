@@ -99,7 +99,7 @@ this loop at all. Four targets, in the order an attacker would want them:
 - `restore.json` — its `chat` field was interpolated into `claude --resume {id}` and *typed into a
   live shell* on the next reboot, so a carriage return in it was a command you never saw. You would
   be confirming a reboot, not a payload. **Fixed:** ids are now validated as UUID-shaped and
-  refused otherwise, falling back to `--continue`. Selfchecked.
+  refused otherwise, and that pane comes back as a shell. Selfchecked.
 - Memos — the agent can write board content, which is what memos *are*, so this is not blocked and
   cannot be. The impact is phishing: a memo that says "run this to fix it". It funnels back into
   Attack A's defence, a human reading a command before holding a button.

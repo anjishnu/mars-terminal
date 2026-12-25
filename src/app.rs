@@ -1102,36 +1102,10 @@ impl App {
         ranked.into_iter().map(|(_, _, r)| r).collect()
     }
 
-    /// The conversation a pane running Claude Code holds.
-    ///
-    /// DISCOVERY IS EVIDENCE; ASSIGNMENT IS A CLAIM. Ask the live process
-    /// first, and fall back to what Mars typed only when the process will
-    /// not say — which is often, and is why the assignment exists at all.
-    ///
-    /// It was the other way round, and an assignment nothing could falsify
-    /// is not evidence. `restore_workspace` records the id it typed
-    /// `--resume` with; when that did not take — the agent came up in a
-    /// FRESH conversation instead, which is exactly what a restart produced
-    /// here — the pane went on naming a transcript that had stopped, and
-    /// outranked the process table saying otherwise. Every reader downstream
-    /// then showed a real transcript of the wrong thread, which from the
-    /// outside is indistinguishable from a pane that has stopped updating.
-    ///
-    /// The claim is also given an expiry, measured in BYTES rather than by
-    /// any clock. A resume that took makes the transcript grow; one that did
-    /// not leaves it exactly as long as it was. A clock test was written
-    /// first and was wrong: the previous daemon's dying agent flushes its
-    /// last lines seconds AFTER the new daemon starts, which is enough to
-    /// make a stopped thread look live. Growth has no such window.
-    fn chat_of(term: &crate::terminal::Term) -> Option<String> {
+    /// The conversation a pane running Claude Code is showing, or why Mars cannot say.
+    fn link_of(term: &crate::terminal::Term) -> Result<crate::session::Link, &'static str> {
         let pane_cwd = term.spawn_cwd.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-        term.foreground_pid()
-            .and_then(|p| crate::session::claude_session_of_pub(p, &pane_cwd))
-            .or_else(|| {
-                term.assigned_chat
-                    .clone()
-                    .filter(|c| crate::conv::transcript_len(c) > term.assigned_chat_len)
-            })
+        crate::session::link(term.foreground_pid().ok_or(crate::session::NOT_CLAUDE)?, &pane_cwd)
     }
 
     /// The mobile board as JSON — the Rover seam's `WorkspaceRow[]` plus the
@@ -1206,8 +1180,8 @@ impl App {
                     // full.
                     if let Some(term) = self.terms.get(t) {
                         if term.foreground_command().as_deref() == Some("claude") {
-                            if let Some(id) = Self::chat_of(term) {
-                                row["chat"] = serde_json::json!(id);
+                            if let Ok(link) = Self::link_of(term) {
+                                row["chat"] = serde_json::json!(link.chat);
                             }
                         }
                     }
@@ -5662,21 +5636,6 @@ impl App {
         // Put the workspace's durable id back on the terminal that was just born. An empty one
         // means the manifest predates ids; the freshly minted one then stands, and this workspace
         // starts its history here rather than inheriting somebody else's.
-        // Resuming names the conversation outright, so record it now rather than hunting for it
-        // later — this is the whole of task #38 for a restored pane.
-        if let crate::session::AgentStart::Resume(id) = start {
-            let pane = self.focused_pane_id();
-            if let Some(PaneContent::Terminal(tid)) = self.panes.get(&pane).map(|p| p.content.clone()) {
-                if let Some(t) = self.terms.get_mut(&tid) {
-                    // Sampled BEFORE the line is typed, so anything the resumed agent writes counts
-                    // as growth. A resume that never takes leaves this untouched, and the claim
-                    // quietly expires instead of outranking the process table forever with the name
-                    // of a conversation that stopped.
-                    t.assigned_chat_len = crate::conv::transcript_len(id);
-                    t.assigned_chat = Some(id.clone());
-                }
-            }
-        }
         if !wid.is_empty() {
             let pane = self.focused_pane_id();
             if let Some(PaneContent::Terminal(tid)) = self.panes.get(&pane).map(|p| p.content.clone()) {
@@ -5685,30 +5644,15 @@ impl App {
                 }
             }
         }
-        if *start == crate::session::AgentStart::Bare {
-            return;
-        }
+        // A bare shell gets nothing typed. See `restore_plan`.
+        let crate::session::AgentStart::Resume(chat) = start else { return };
         let id = self.focused_pane_id();
         if let Some(PaneContent::Terminal(tid)) = self.panes.get(&id).map(|p| p.content.clone()) {
             if let Some(t) = self.terms.get_mut(&tid) {
-                // `--resume <id>` when the id is known, because `--continue` reopens the most
-                // recent conversation IN THIS DIRECTORY and that is only the right one by luck:
-                // this very session is keyed to `Mars-Mission` while its panes live in
-                // `Mars-Mission/mars-terminal`, so `--continue` would confidently restore a
-                // different conversation. `--continue` stays as the fallback for a pane whose id
-                // was never captured.
-                let line = match start {
-                    crate::session::AgentStart::Resume(id) => format!("claude --resume {id}\r"),
-                    crate::session::AgentStart::Continue => "claude --continue\r".to_string(),
-                    // Nothing is typed. See `restore_plan`: a second pane in the same directory
-                    // would resume the FIRST pane's conversation, and two copies of one thread
-                    // read as success while the other thread is quietly gone.
-                    crate::session::AgentStart::Bare => return,
-                };
                 // Marker-gated, not prompt-gated: the glyph heuristic fires on a prompt that is
                 // drawn but not yet reading, and this line vanishing silently is the difference
                 // between the conversation coming back and a bare shell wearing its hint.
-                t.send_bytes_marker_gated(line.as_bytes());
+                t.send_bytes_marker_gated(format!("claude --resume {chat}\r").as_bytes());
             }
         }
     }
@@ -7024,8 +6968,9 @@ impl App {
         }
     }
 
-    /// Read what every pane is doing. Costs no tokens and no `ps`: a process-group lookup, a small
-    /// status file, and whatever the transcript gained since the last look.
+    /// Read what every pane is doing. Costs no tokens: a process-group lookup, a small
+    /// status file, and whatever the transcript gained since the last look. One `ps` for a program
+    /// that keeps no Claude record.
     pub fn maybe_read_facts(&mut self) {
         if !self.board_has_reader && !self.client_attached {
             return;
@@ -7065,14 +7010,14 @@ impl App {
         if term.exited {
             return None; // its exit code already says how it ended
         }
-        let Some(pid) = term.foreground_pid() else {
+        if term.foreground_pid().is_none() {
             return term.ran().filter(|r| r.ended.is_some()).map(|r| r.facts(""));
-        };
+        }
         let tail = self.terminal_tail(id, 24);
         let line = facts::last_line(&tail);
         let program = self.fg_commands.get(&id).map(String::as_str).unwrap_or("");
-        let status = crate::session::claude_status(pid);
-        if status.is_none() && program != "claude" {
+        let link = Self::link_of(term);
+        if link == Err(crate::session::NOT_CLAUDE) && program != "claude" {
             return Some(match term.ran().filter(|r| r.ended.is_none()) {
                 Some(mut r) => {
                     if r.command.is_empty() {
@@ -7084,7 +7029,7 @@ impl App {
             });
         }
         let menu = crate::briefing::menu_of(&tail).map(|m| m.question);
-        let chat = Self::chat_of(term);
+        let chat = link.as_ref().ok().map(|l| l.chat.clone());
         if self.conversations.get(&id).map(|c| &c.chat) != chat.as_ref() {
             self.conversations.remove(&id);
             if let Some(c) = chat.as_deref().and_then(facts::Conversation::open) {
@@ -7093,14 +7038,11 @@ impl App {
         }
         if let Some(c) = self.conversations.get_mut(&id) {
             if c.refresh().is_ok() {
-                return Some(c.facts(status.as_deref(), menu.as_deref()));
+                return Some(c.facts(link.as_ref().ok().map(|l| l.status.as_str()), menu.as_deref()));
             }
         }
         // Say what is missing, and show the screen. Never guess.
-        let why = match chat {
-            Some(_) => "Nothing asked yet",
-            None => "Can't tell which conversation this is",
-        };
+        let why = link.as_ref().err().copied().unwrap_or("Nothing asked yet");
         let mut f = facts::from_screen("claude", if chat.is_some() { "" } else { line }, why);
         if let Some(q) = menu {
             f.state = Some(State::Waiting);
