@@ -1,8 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.7.12
 
 Every row says what its pane is doing, from the record instead of a model's guess.
+
+### Added
+
+- **A ready-made Mars.** `curl -fsSL https://mars-terminal.com/install.sh | sh` downloads the build
+  for your Mac or Linux machine in seconds and checks it. Before, everyone compiled Mars first.
+  `mars ssh` uses the same installer on a remote machine. It compiles only where there is no build.
+- **Alerts with Rover closed.** A phone that turns alerts on hears from this machine when an agent
+  needs it. The machine sends them itself, encrypted, through Apple's or Google's push service.
 
 ### Changed
 
