@@ -17,6 +17,8 @@
   say, the row says why.
 - **A restart never opens a guess.** An agent comes back in its own conversation, in the folder it
   ran in, or as a plain shell. Mars no longer types `claude --continue`.
+- **A terminal gets its size back when the phone leaves.** It stayed phone-sized on the desk, with
+  Claude squeezed into a corner, until somebody typed in it.
 
 ## 0.7.12
 

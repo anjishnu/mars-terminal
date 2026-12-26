@@ -32,7 +32,9 @@ Rover is the semantics-first mobile client (see `design_ideas/rover-brand.md`,
   `Terminal::resize` (→ SIGWINCH). Mars reclaims the moment the desk user interacts — the
   `SrvEvent::Input` `ev` branch clears `mobile_reflow` on any redraw-forcing input, and the
   next render sizes back to the layout. Selfcheck "rover takeover / reclaim" covers both
-  directions (render honours takeover; reclaim on clear).
+  directions (render honours takeover; reclaim on clear). It is also released when the watching
+  connection ends (`SrvEvent::WatchPane.conn`): a phone that loses signal never sends `unwatch`, and
+  the resize happens in the render, so a release must set `needs_redraw`.
 
 ## Current state (2026-07, post redesign)
 - Route is **`/rover`** (`src/routes/rover.tsx` → `src/rover/*`), NOT `/c`. Dev/build/typecheck:

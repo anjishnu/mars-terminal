@@ -4273,6 +4273,43 @@ fi
                 // Put the name back so the teardown below still finds it.
                 session::rename_main(&renamed, &bname)?;
             }
+
+            // A phone borrows a terminal's size and vanishes without saying so. The desk gets the
+            // size back though nobody types there and another subscriber is still connected.
+            {
+                let mut panes = |r: &mut BufReader<UnixStream>| -> Vec<usize> {
+                    owner.pump();
+                    let v = next_board(r, 5).unwrap_or_default();
+                    let ids = v["rows"].as_array().into_iter().flatten();
+                    ids.filter_map(|row| row["paneId"].as_str()?.parse().ok()).collect()
+                };
+                drain_boards(&mut sub_r);
+                let before = panes(&mut sub_r);
+                session::write_frame(&mut sub_w, &session::ClientFrame::NewTerminal)?;
+                let pane = (0..20)
+                    .find_map(|_| panes(&mut sub_r).into_iter().find(|id| !before.contains(id)))
+                    .expect("the new terminal never reached the board");
+                let said = std::env::temp_dir().join(format!("mars-size-{}", std::process::id()));
+                let mut size = |w: &mut UnixStream| -> Result<String> {
+                    let _ = std::fs::remove_file(&said);
+                    let ask = format!("stty size > '{}'\r", said.display());
+                    session::write_frame(w, &session::ClientFrame::PaneInput { pane, data: ask })?;
+                    let read = || std::fs::read_to_string(&said).unwrap_or_default().trim().to_string();
+                    assert!(wait_until(|| { owner.pump(); !read().is_empty() }), "the terminal never said its size");
+                    Ok(read())
+                };
+                let desk = size(&mut sub_w)?;
+                let mut phone = crate::sys::control::connect(&bpath)?;
+                session::write_frame(&mut phone, &session::ClientFrame::Subscribe)?;
+                session::write_frame(&mut phone, &session::ClientFrame::WatchPane {
+                    pane: Some(pane), cols: Some(40), rows: Some(14), raw: false,
+                })?;
+                assert_eq!(size(&mut phone)?, "14 40", "the phone did not get the terminal at its own size");
+                drop(phone);
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                assert_eq!(size(&mut sub_w)?, desk, "a phone that left kept the terminal at its size");
+                let _ = std::fs::remove_file(&said);
+            }
             drop(sub);
             session::kill_main(&bname)?;
             bserver.join().expect("board-test server panicked")?;

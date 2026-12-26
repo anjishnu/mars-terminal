@@ -1119,7 +1119,8 @@ enum SrvEvent {
     PaneInput { pane: usize, data: String },
     /// A subscriber wants to watch (or stop watching) a pane's screen, at their size.
     /// `raw` selects the xterm.js byte-stream path over the ANSI-snapshot path.
-    WatchPane { pane: Option<usize>, cols: Option<u16>, rows: Option<u16>, raw: bool },
+    /// `conn` names the subscriber, so only whoever holds the pane's size can give it up.
+    WatchPane { pane: Option<usize>, cols: Option<u16>, rows: Option<u16>, raw: bool, conn: u64 },
     /// A subscriber asked to open a new terminal tab (the phone's "New terminal").
     NewTerminal,
     /// Open a terminal and start a coding agent in it. See `ClientFrame::NewAgent`.
@@ -1296,6 +1297,7 @@ enum LastInput {
 /// Mirror identities. A vector index is a derived id — it changes when an earlier mirror is
 /// pruned — so the target that was typed into would silently become a different one.
 static MIRROR_IDS: AtomicU64 = AtomicU64::new(1);
+static SUBSCRIBER_IDS: AtomicU64 = AtomicU64::new(1);
 
 /// A second render target. Owns nothing — not the session, and not its size.
 struct MirrorTarget {
@@ -1618,6 +1620,7 @@ pub fn server_main(name: &str, file: Option<String>) -> Result<()> {
     let mut last_tail: std::collections::HashMap<usize, Vec<String>> = std::collections::HashMap::new();
     let mut last_pane_json: Option<String> = None;
     let mut watched_pane: Option<usize> = None;
+    let mut watcher = 0;
     // Whether the watched pane is streamed as raw PTY bytes (the xterm.js renderer) rather
     // than ~1 Hz ANSI snapshots. Carries the pane's raw tap, so it's cleared when the last
     // phone drops (below) to stop the reader thread from buffering output nobody reads.
@@ -1992,7 +1995,10 @@ pub fn server_main(name: &str, file: Option<String>) -> Result<()> {
                     Err(why) => app.write_to_pane(pane, &format!("\r# mars: {why}\r")),
                 }
             }
-            Ok(SrvEvent::WatchPane { pane, cols, rows, raw }) => {
+            // Somebody else is watching now: a late goodbye must not blank their screen.
+            Ok(SrvEvent::WatchPane { pane: None, conn, .. }) if conn != watcher => {}
+            Ok(SrvEvent::WatchPane { pane, cols, rows, raw, conn }) => {
+                watcher = conn;
                 let raw = raw && pane.is_some();
                 // Switching panes or leaving raw mode → stop capturing the old pane's output.
                 if watch_raw {
@@ -2012,15 +2018,16 @@ pub fn server_main(name: &str, file: Option<String>) -> Result<()> {
                 }
                 // Rover takes over the pane's size while watching: reflow it to the phone's
                 // width even with a desktop attached (the render honours `mobile_reflow`).
-                // Mars reclaims it the instant the desk user interacts (SrvEvent::Input).
+                // Mars reclaims it the instant the desk user interacts (SrvEvent::Input), or the
+                // phone goes. The redraw is what resizes the pane, so it must follow either way.
                 match (pane, cols, rows) {
                     (Some(p), Some(c), Some(r)) => {
                         app.mobile_reflow = Some((p, r, c));
                         app.resize_pane_to(p, r, c);
-                        app.needs_redraw = true;
                     }
                     _ => app.mobile_reflow = None,
                 }
+                app.needs_redraw = true;
                 // Raw mode: SEED xterm.js with the current screen so it starts in sync; byte
                 // deltas then stream on each tick below. Seed ONLY when the watched pane
                 // changes — a phone re-watches on every grid nudge (keyboard, command bar,
@@ -2485,6 +2492,7 @@ fn client_connection(
             // TODO(serve.rs): translate ClientAction frames to daemon ops here
             // or in the bridge. Return on EOF; the server prunes the dead push
             // stream on its next write.
+            let conn = SUBSCRIBER_IDS.fetch_add(1, Ordering::SeqCst);
             loop {
                 let mut line = String::new();
                 match reader.read_line(&mut line) {
@@ -2515,7 +2523,7 @@ fn client_connection(
                         }
                     }
                     Ok(ClientFrame::WatchPane { pane, cols, rows, raw }) => {
-                        if tx.send(SrvEvent::WatchPane { pane, cols, rows, raw }).is_err() {
+                        if tx.send(SrvEvent::WatchPane { pane, cols, rows, raw, conn }).is_err() {
                             break;
                         }
                     }
@@ -2561,6 +2569,8 @@ fn client_connection(
                     _ => {}
                 }
             }
+            // A phone that loses signal never says it stopped watching.
+            let _ = tx.send(SrvEvent::WatchPane { pane: None, cols: None, rows: None, raw: false, conn });
             return;
         }
         Ok(ClientFrame::BrokerRoute) => {
