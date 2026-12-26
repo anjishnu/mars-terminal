@@ -3968,6 +3968,12 @@ fn handle_client_msg(
         // A whole new session: spawn its daemon here (the bridge is the same binary), and the
         // multiplexed routing serves it the moment its socket answers. The phone adds its own
         // fleet row — nothing else to do host-side.
+        // A name to offer the person making a session. They can type another.
+        Some("session.name") => {
+            if let Ok(name) = session::next_auto_name() {
+                let _ = tx.send(serde_json::json!({ "t": "session.name", "name": name }).to_string());
+            }
+        }
         Some("new_session") => {
             if let Some(name) = v.get("name").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
                 let msg = match session::spawn_daemon(name, None) {

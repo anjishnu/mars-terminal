@@ -8,6 +8,8 @@
   come first with the reason for each, and the folders can be walked. Mars holds the pick through a
   restart and drops it when the terminal moves to another conversation. Automated calls and old
   copies are not offered.
+- **`mars new` names the session for you.** Without a name it used to stop with a usage error. It now
+  picks three words, as a bare `mars` does. Rover offers one too when you start a session there.
 
 ### Fixed
 
