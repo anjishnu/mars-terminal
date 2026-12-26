@@ -946,6 +946,11 @@ pub fn view(repo: &Path, ts: u64, stale_secs: u64) -> serde_json::Value {
 
 /// Read one board frame from a live session by subscribing exactly as Rover does.
 fn board_of(session: &str) -> Option<SessionSnap> {
+    parse_board(&board_json(session)?)
+}
+
+/// The session's board as its daemon has it now.
+pub fn board_json(session: &str) -> Option<String> {
     let path = crate::session::socket_path(session).ok()?;
     let stream = crate::sys::control::connect(&path).ok()?;
     let mut w = stream.try_clone().ok()?;
@@ -962,7 +967,7 @@ fn board_of(session: &str) -> Option<SessionSnap> {
             if let Ok(crate::session::ServerFrame::Board { json }) =
                 serde_json::from_str::<crate::session::ServerFrame>(line.trim())
             {
-                return parse_board(&json);
+                return Some(json);
             }
         }
     }
@@ -4220,19 +4225,21 @@ pub fn rover_chat_stream(
     }
     let status = child.wait().ok();
     let text = text.trim().to_string();
-    if let Some(e) = err {
+    let failed = err.or_else(|| {
+        text.is_empty().then(|| {
+            let mut said = String::new();
+            let _ = child.stderr.take().map(|mut s| s.read_to_string(&mut said));
+            if said.trim().is_empty() { format!("claude exited {status:?} with no answer") } else { said.trim().to_string() }
+        })
+    });
+    if let Some(e) = failed {
+        // Its conversation is gone: cleaned up, or never saved because the first turn failed.
+        // Asked for again it would fail every question from here on, so the chat starts over.
+        let gone = e.contains("No conversation found");
+        if gone && chat_thread_path(session).is_some_and(|p| std::fs::remove_file(p).is_ok()) {
+            return rover_chat_stream(session, message, target, ts, on_delta, on_stage);
+        }
         return (e.chars().take(400).collect(), false);
-    }
-    if text.is_empty() {
-        let msg = child.stderr.take()
-            .map(|mut s| { let mut b = String::new(); let _ = s.read_to_string(&mut b); b })
-            .unwrap_or_default();
-        let msg = msg.trim();
-        return (
-            if msg.is_empty() { format!("claude exited {status:?} with no answer") }
-            else { msg.chars().take(400).collect() },
-            false,
-        );
     }
     (text, true)
 }
@@ -4288,13 +4295,28 @@ pub fn split_proposals(answer: &str) -> (String, Vec<serde_json::Value>) {
             // "terminal 3" that has spent two hours on a migration is the case that ruling was
             // never about, and the agent is the thing that knows what it has been doing.
             //
-            // The pane is NOT the agent's to choose: it names a workspace only by proposing for
-            // the one the captain is looking at, and the device supplies the id at tap time — the
-            // same rule that keeps `run` from picking its own target.
+            // It may say WHICH workspace ("rename terminal 1"), by the number it was listed under.
+            // The card shows the old name beside the new one. Without it, the one on screen.
             Some("rename") => {
                 if let Some(name) = get("name") {
+                    let mut p = serde_json::json!({ "id": id, "verb": "rename", "name": name, "why": why });
+                    if let Some(to) = get("to") {
+                        p["to"] = serde_json::json!(to);
+                    }
+                    out.push(p);
+                }
+            }
+            // Words for an agent, and a task for a new one. The model says who it thinks was meant;
+            // `aim::ground` checks that against what is really running, and the card shows it.
+            Some("tell") => {
+                if let (Some(to), Some(text)) = (get("to"), get("text")) {
+                    out.push(serde_json::json!({ "id": id, "verb": "tell", "to": to, "text": text, "why": why }));
+                }
+            }
+            Some("start") => {
+                if let (Some(project), Some(task)) = (get("project"), get("task")) {
                     out.push(serde_json::json!({
-                        "id": id, "verb": "rename", "name": name, "why": why
+                        "id": id, "verb": "start", "project": project, "task": task, "why": why
                     }));
                 }
             }

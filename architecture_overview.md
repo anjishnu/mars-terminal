@@ -556,8 +556,15 @@ timeline wants the sequence and keeps it.
   belongs to another program that changes on its own schedule. Reads are bounded to
   the file's tail: the live transcript of a long session on this machine is 188 MB.
 
+`timeline.rs` also lists the projects Claude was used in, which is where Rover can start work.
+
 Both read the tail rather than the head, which is not an optimisation — a transcript
 is append-only, so its head can only ever hold the name a conversation was born with.
+
+### `aim.rs` — what the chat's offers point at
+
+The chat's model names an agent, a project or a document in its own words. This checks each name
+against what is really there and drops an offer that matches nothing or more than one.
 
 ### `serve.rs` — the Rover bridge (feature `web`)
 

@@ -3733,6 +3733,9 @@ fn handle_client_msg(
                 // looks broken, and released as it arrives the same answer starts almost at once.
                 let tx3 = tx2.clone();
                 let tx4 = tx2.clone();
+                let board = board_now(&sess);
+                let projects = crate::timeline::projects(None);
+                let ctx = format!("{}\n{ctx}", crate::aim::digest(&board, &projects, &docs_here(&projects)));
                 let (answer, usable) = crate::manager::rover_chat_stream(
                     &sess, &q, &ctx, crate::worklog::now_secs(),
                     |so_far| {
@@ -3768,8 +3771,10 @@ fn handle_client_msg(
                 // handed must already be absolute. Judging a path here and then shipping the
                 // relative form would put a working button on a path that cannot be opened.
                 let base = crate::manager::session_cwd(&sess);
+                let board = board_now(&sess); // again: an agent may have gone while it was thinking
                 proposals = proposals
                     .into_iter()
+                    .filter_map(|p| crate::aim::ground(p, &board, &projects))
                     .filter_map(|mut p| {
                         if p.get("verb").and_then(|x| x.as_str()) != Some("open") {
                             return Some(p);
@@ -3797,7 +3802,7 @@ fn handle_client_msg(
                         serde_json::Value::Array(proposals)
                     )
                 } else {
-                    "{\"text\":\"\",\"fallback\":true}".to_string()
+                    format!("{{\"text\":\"\",\"fallback\":true,\"staleReason\":{}}}", json_str(&answer))
                 };
                 let _ = tx2.send(format!("{{\"t\":\"summary\",\"id\":\"chat\",\"summary\":{}}}", summary));
             });
@@ -4095,6 +4100,49 @@ fn handle_client_msg(
                 if let Ok(mut conn) = crate::sys::control::connect(socket) {
                     let _ = session::write_frame(&mut conn, &ClientFrame::BindChat { pane, chat: chat.to_string() });
                 }
+            }
+        }
+        // Where work can be started from the phone. Off the socket's thread, as `agent.find` is.
+        Some("work.projects") => {
+            let one = v.get("path").and_then(|x| x.as_str()).map(str::to_string);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let list = crate::timeline::projects(one.as_deref());
+                let _ = tx.send(serde_json::json!({ "t": "work.projects", "path": one, "projects": list }).to_string());
+            });
+        }
+        Some("docs.recent") => {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let docs = crate::aim::docs_json(&docs_here(&crate::timeline::projects(None)));
+                let _ = tx.send(serde_json::json!({ "t": "docs.recent", "docs": docs }).to_string());
+            });
+        }
+        // Start Claude on a task. Only a refusal is answered here: the board row that carries this
+        // `id` is the proof it started, and it outlives a phone that lost its connection.
+        Some("work.start") => {
+            let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            let (id, cwd, task) = (text("id"), text("cwd"), text("task"));
+            let copy = v.get("copy").and_then(|x| x.as_bool()).unwrap_or(false);
+            let dir = std::path::Path::new(&cwd);
+            // The task is one argument to Claude, and Linux allows one 128 KB.
+            const TASK_MAX: usize = 100_000;
+            let why = if !session::valid_chat_id(&id) || task.trim().is_empty() {
+                Some("There was no task to send.")
+            } else if task.len() > TASK_MAX {
+                Some("That is too long to send as one task.")
+            } else if !dir.is_absolute() || !dir.is_dir() {
+                Some("That folder is no longer on the machine.")
+            } else if copy && !crate::timeline::in_git(dir) {
+                Some("A separate copy needs a git project, and this folder is not one.")
+            } else {
+                let frame = ClientFrame::StartWork { id: id.clone(), cwd, task, copy };
+                let sent = crate::sys::control::connect(socket)
+                    .is_ok_and(|mut conn| session::write_frame(&mut conn, &frame).is_ok());
+                (!sent).then_some("This session is not running any more.")
+            };
+            if let Some(why) = why {
+                let _ = tx.send(serde_json::json!({ "t": "work.refused", "id": id, "why": why }).to_string());
             }
         }
         // The agent conversation as rows, for the phone's timeline lens.
@@ -4806,6 +4854,16 @@ pub fn client_reply_for_test(frame: &str) -> Option<String> {
 }
 pub fn fs_home_for_test() -> PathBuf {
     fs_home()
+}
+
+fn board_now(session: &str) -> serde_json::Value {
+    crate::manager::board_json(session).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
+}
+
+/// Documents the phone can open: `fs.read` refuses anything outside the shared folder.
+fn docs_here(projects: &[serde_json::Value]) -> Vec<crate::aim::Doc> {
+    let open: Vec<_> = projects.iter().filter(|p| p["path"].as_str().is_some_and(|d| resolve_path(d).is_ok())).cloned().collect();
+    crate::aim::docs(&open, 200)
 }
 
 fn resolve_path(raw: &str) -> std::io::Result<PathBuf> {

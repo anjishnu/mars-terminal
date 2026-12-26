@@ -1,12 +1,28 @@
 # Changelog
 
-## Unreleased
+## 0.7.14
+
+Rover's chat can act, but only when you press the button.
+
+### Added
+
+- **Start work from Rover.** Send a task from your phone and Mars opens the project, starts Claude
+  and gives it the task, in a separate copy of the project if you ask for one. The tab you have open
+  at the desk stays where it is.
+- **Rover's chat can offer to act.** Ask it to pass something on, start work or find a document and it
+  answers with a card. Nothing goes to an agent until you press Send.
 
 ### Fixed
 
 - **Rover's chat can only read.** It was meant to look and suggest, but Claude was still handed every
   tool it has, along with your connectors, and could message another agent without you pressing Send.
   It now gets three: read a file, search, and list files.
+- **When Claude cannot answer in the chat, Rover is told why.** The reason, such as not being logged
+  in, was dropped.
+- **The chat recovers when its conversation is gone.** Every question after that failed; it now starts
+  a new one.
+- **An agent can be written to right after a restart.** Mars waited for a slow timer before it looked
+  at what each terminal was running.
 
 ## 0.7.13
 

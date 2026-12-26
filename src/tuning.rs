@@ -154,6 +154,8 @@ pub struct Tuning {
     pub terminal_scrollback_lines: usize,
     pub terminal_line_log_bytes: usize,
     pub terminal_startup_probe_ms: u64,
+    pub work_start_secs: u64,
+    pub docs_folders_max: usize,
     pub autosave_secs: u64,
     pub project_index_max: usize,
     pub project_ignore: Vec<String>,
@@ -272,6 +274,8 @@ impl Default for Tuning {
             terminal_scrollback_lines: 10_000,
             terminal_line_log_bytes: 8 * 1024 * 1024,
             terminal_startup_probe_ms: 5000,
+            work_start_secs: 30,
+            docs_folders_max: 400,
             autosave_secs: 30,
             project_index_max: 20_000,
             project_ignore: ["target", "node_modules", ".git", "dist", "build", ".venv"]
@@ -529,6 +533,11 @@ fn default_knobs() -> Vec<(&'static str, Knob)> {
             "Delay and retry interval for the readiness probe used when a fresh \
              shell has an empty or unrecognized prompt. Commands and typing stay \
              buffered until the shell accepts the probe.")),
+        ("work_start_secs", knob(json!(d.work_start_secs),
+            "How long work started from Rover may wait for Claude to appear before its \
+             row says it has not started.")),
+        ("docs_folders_max", knob(json!(d.docs_folders_max),
+            "How many folders of one project are searched for documents to list in Rover.")),
         ("autosave_secs", knob(json!(d.autosave_secs),
             "Seconds between silent autosaves of modified buffers that have a file \
              path (also fires on session detach/disconnect). 0 disables.")),
@@ -782,6 +791,8 @@ pub fn load() -> Tuning {
             get_u64(&map, "terminal_scrollback_lines", t.terminal_scrollback_lines as u64) as usize;
         t.terminal_startup_probe_ms =
             get_u64(&map, "terminal_startup_probe_ms", t.terminal_startup_probe_ms).max(1);
+        t.work_start_secs = get_u64(&map, "work_start_secs", t.work_start_secs);
+        t.docs_folders_max = get_u64(&map, "docs_folders_max", t.docs_folders_max as u64) as usize;
         t.autosave_secs = get_u64(&map, "autosave_secs", t.autosave_secs);
         t.project_index_max = get_u64(&map, "project_index_max", t.project_index_max as u64) as usize;
         t.tree_width = get_u64(&map, "tree_width", t.tree_width as u64) as u16;
