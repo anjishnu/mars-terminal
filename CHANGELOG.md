@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.7.13
+
+Every terminal keeps its own conversation, and its own size.
 
 ### Added
 
