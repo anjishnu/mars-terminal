@@ -229,6 +229,27 @@ fn menu_option(line: &str) -> Option<(bool, u32, String)> {
     Some((cursor, digits.parse().ok()?, words.trim().to_string()))
 }
 
+/// Claude's first question in a new folder. It has no numbers, so only these exact words count:
+/// `❯` beside a word is how many programs draw a list that is not waiting on anyone.
+fn trust_menu(rows: &[String]) -> Option<Menu> {
+    let ask = rows.iter().rposition(|l| l.trim() == "Trust this folder?")?;
+    let words = |l: &str| l.trim().trim_start_matches('❯').trim().to_string();
+    let is = |l: &String| matches!(words(l).as_str(), "No, exit" | "Yes, I trust this folder");
+    let first = ask + rows[ask..].iter().position(is)?;
+    let pair = rows.get(first..first + 2).filter(|p| p.iter().all(is) && words(&p[0]) != words(&p[1]))?;
+    let on: Vec<usize> = (0..2).filter(|i| pair[*i].trim().starts_with('❯')).collect();
+    if on.len() != 1 || rows[first + 2..].iter().filter(|l| !l.trim().is_empty()).count() > 3 {
+        return None;
+    }
+    let detail = rows[ask + 1..first].iter().map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
+    Some(Menu {
+        question: "Trust this folder?".into(),
+        detail: detail.take(3).collect(),
+        options: pair.iter().map(|l| words(l)).collect(),
+        cursor: on[0],
+    })
+}
+
 /// Read a numbered menu off the bottom of a screen.
 ///
 /// THE CURSOR IS THE PROOF. Claude's own prose is full of numbered lists, and reading one of those
@@ -242,6 +263,9 @@ fn menu_option(line: &str) -> Option<(bool, u32, String)> {
 /// keys choose by position, so a label cut short still answers correctly.
 pub fn menu_of(tail: &str) -> Option<Menu> {
     let rows: Vec<String> = tail.lines().map(unframe).collect();
+    if let Some(m) = trust_menu(&rows) {
+        return Some(m);
+    }
     let indent = |l: &str| l.chars().take_while(|c| c.is_whitespace()).count();
     // The bottom-most option, then up through the run: options and the lines wrapped from them.
     let last = rows.iter().rposition(|l| menu_option(l).is_some())?;

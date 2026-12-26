@@ -91,16 +91,31 @@ fn projects_root() -> Option<PathBuf> {
 }
 
 /// Locate a transcript by conversation id.
+///
+/// Sent to the background, a conversation takes a new id at once and gets a file only when
+/// something is next said. Until then its words are in the file it came from.
 pub fn transcript_for(chat: &str) -> Option<PathBuf> {
     if chat.is_empty() {
         return None;
     }
-    let root = projects_root()?;
+    let claude = crate::sys::paths::home_dir()?.join(".claude");
+    transcript_in(&claude, chat).or_else(|| transcript_in(&claude, &moved_from(&claude, chat)?))
+}
+
+fn transcript_in(claude: &Path, chat: &str) -> Option<PathBuf> {
     let want = format!("{chat}.jsonl");
-    std::fs::read_dir(root).ok()?.flatten().find_map(|e| {
+    std::fs::read_dir(claude.join("projects")).ok()?.flatten().find_map(|e| {
         let p = e.path().join(&want);
         p.is_file().then_some(p)
     })
+}
+
+/// Claude names a job after the start of its conversation's id.
+pub(crate) fn moved_from(claude: &Path, chat: &str) -> Option<String> {
+    let state = claude.join("jobs").join(chat.get(..8)?).join("state.json");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(state).ok()?).ok()?;
+    let from = v["movedFromSessionId"].as_str().filter(|_| v["sessionId"].as_str() == Some(chat))?;
+    crate::session::valid_chat_id(from).then(|| from.to_string())
 }
 
 fn cursor_path(session_dir: &Path, pane: &str) -> PathBuf {

@@ -196,6 +196,12 @@ impl Conversation {
     /// Read what was added since the last look. An error means the file could not be read, which
     /// the row says instead of repeating what it knew.
     pub fn refresh(&mut self) -> std::io::Result<()> {
+        // Read from the file it moved from, until it has its own.
+        if self.path.file_stem().is_some_and(|s| s != self.chat.as_str()) {
+            if let Some(path) = crate::conv::transcript_for(&self.chat).filter(|p| *p != self.path) {
+                *self = Self::at(&self.chat, path);
+            }
+        }
         let mut f = std::fs::File::open(&self.path)?;
         let len = f.metadata()?.len();
         if len < self.at {

@@ -1103,9 +1103,19 @@ impl App {
     }
 
     /// The conversation a pane running Claude Code is showing, or why Mars cannot say.
-    fn link_of(term: &crate::terminal::Term) -> Result<crate::session::Link, &'static str> {
+    pub fn link_of(&self, term: &crate::terminal::Term) -> Result<crate::session::Link, &'static str> {
         let pane_cwd = term.spawn_cwd.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-        crate::session::link(term.foreground_pid().ok_or(crate::session::NOT_CLAUDE)?, &pane_cwd)
+        let pid = term.foreground_pid().ok_or(crate::session::NOT_CLAUDE)?;
+        let picked = term.picked.as_ref().filter(|(p, _)| *p == pid).map(|(_, chat)| chat.as_str());
+        crate::session::link(pid, &pane_cwd, picked)
+    }
+
+    /// A person said which conversation this pane shows.
+    pub fn bind_chat(&mut self, pane: PaneId, chat: String) {
+        let Some(PaneContent::Terminal(tid)) = self.panes.get(&pane).map(|p| p.content.clone()) else { return };
+        if let Some(t) = self.terms.get_mut(&tid) {
+            t.picked = t.foreground_pid().map(|pid| (pid, chat));
+        }
     }
 
     /// The mobile board as JSON — the Rover seam's `WorkspaceRow[]` plus the
@@ -1180,8 +1190,19 @@ impl App {
                     // full.
                     if let Some(term) = self.terms.get(t) {
                         if term.foreground_command().as_deref() == Some("claude") {
-                            if let Ok(link) = Self::link_of(term) {
-                                row["chat"] = serde_json::json!(link.chat);
+                            // Where Claude runs, not where the shell was born: that is the folder
+                            // its conversations are filed under.
+                            match self.link_of(term) {
+                                Ok(link) => {
+                                    row["chat"] = serde_json::json!(link.chat);
+                                    row["cwd"] = serde_json::json!(link.cwd);
+                                }
+                                Err(why) => {
+                                    row["unlinked"] = serde_json::json!(why);
+                                    if let Some(c) = term.foreground_pid().and_then(crate::session::claude_cwd) {
+                                        row["cwd"] = serde_json::json!(c);
+                                    }
+                                }
                             }
                         }
                     }
@@ -7016,7 +7037,7 @@ impl App {
         let tail = self.terminal_tail(id, 24);
         let line = facts::last_line(&tail);
         let program = self.fg_commands.get(&id).map(String::as_str).unwrap_or("");
-        let link = Self::link_of(term);
+        let link = self.link_of(term);
         if link == Err(crate::session::NOT_CLAUDE) && program != "claude" {
             return Some(match term.ran().filter(|r| r.ended.is_none()) {
                 Some(mut r) => {
