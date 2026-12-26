@@ -56,6 +56,8 @@ mod syntax;
 // The Rover bridge (`mars serve` / `mars qr`) is optional; without `web` it isn't
 // compiled at all (no stub needed — its CLI arms print a rebuild hint instead).
 #[cfg(feature = "web")]
+mod aim;
+#[cfg(feature = "web")]
 mod push;
 #[cfg(feature = "web")]
 mod serve;
@@ -8713,6 +8715,45 @@ fi
             assert_eq!(two[0], ("far".to_string(), "Matches this screen".to_string()), "two are not: {two:?}");
             std::fs::remove_dir_all(&root).ok();
         }
+        // START WORK: the task reaches Claude exactly, once, without moving the person at the desk.
+        #[cfg(all(unix, feature = "web"))]
+        {
+            let root = std::env::temp_dir().join(format!("mars-work-{}", std::process::id()));
+            let (repo, plain) = (root.join("it's a repo"), root.join("plain"));
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            std::fs::create_dir_all(repo.join("sub")).unwrap();
+            std::fs::create_dir_all(&plain).unwrap();
+            let p = |d: &std::path::Path| d.display().to_string();
+            let copy = format!("{}/.claude/worktrees/calm-fox", p(&repo));
+            let list = timeline::projects_from(
+                vec![(copy.clone(), 9), (p(&plain), 8), (p(&repo), 7), (p(&root.join("gone")), 6)],
+                &[copy, p(&repo.join("sub")), p(&root)],
+            );
+            let got: Vec<_> = list.iter().map(|v| (v["path"].as_str().unwrap().to_string(), v["git"] == true, v["agents"].as_u64().unwrap())).collect();
+            assert_eq!(got, vec![(p(&repo), true, 2), (p(&plain), false, 0)],
+                "a separate copy counts as its project, and a deleted folder is not offered");
+
+            let settings = serde_json::json!({ "projects": { "/w/a": { "hasTrustDialogAccepted": true }, "/w/b": {} } });
+            let trusts = |d: &str| timeline::trusted(Some(&settings), d);
+            assert!(trusts("/w/a") && trusts("/w/a/sub") && !trusts("/w/b") && !trusts("/w/ab"));
+            assert!(timeline::trusted(None, "/w/b"), "no settings to read is not a refusal");
+
+            let task = "-x fix \"it\"; `touch pwned` $(touch pwned) 'and'\n\tthis!! \\ é";
+            let file = repo.join("task");
+            for (copy, flag) in [(false, ""), (true, "--worktree|")] {
+                std::fs::write(&file, task).unwrap();
+                let line = app::work_line(&file, copy);
+                let out = std::process::Command::new("sh")
+                    .current_dir(&plain)
+                    .arg("-c")
+                    .arg(format!("claude() {{ printf '%s|' \"$@\"; }}\n{}", line.trim_end()))
+                    .output()
+                    .unwrap();
+                assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{flag}--|{task}|"), "the task changed on its way");
+                assert!(!file.exists() && !plain.join("pwned").exists(), "the task was run, or left behind");
+            }
+            std::fs::remove_dir_all(&root).ok();
+        }
         // THE DOT. `timeline.rs` mapped `/` and left `.` alone, so any dotted path matched no
         // directory, and the candidate list widened to every conversation on the machine.
         assert_eq!(crate::conv::project_slug("/Users/x/.mars/manager"), "-Users-x--mars-manager",
@@ -9803,6 +9844,46 @@ fi
         }
         println!("[selfcheck] rover: a proposal is parsed strictly and never picks its own target ... PASS");
 
+        #[cfg(feature = "web")]
+        {
+            let board = serde_json::json!({ "rows": [
+                { "paneId": "1", "name": "shop", "kind": "terminal", "cmd": "claude", "chat": "a", "verdict": "blocked", "cwd": "/w/shop",
+                  "blocked": { "prompt": "A or B?" }, "facts": { "title": "Coupon bug", "ask": "fix it", "now": "A or B?" } },
+                { "paneId": "2", "name": "Notes", "kind": "terminal", "verdict": "idle", "cwd": "/w" },
+                { "paneId": "3", "name": "twin", "cmd": "claude", "chat": "b" }, { "paneId": "4", "name": "twin", "cmd": "claude", "chat": "c" },
+            ]});
+            let projects = [serde_json::json!({ "path": "/w/shop" }), serde_json::json!({ "path": "/a/x" }), serde_json::json!({ "path": "/b/x" })];
+            let aimed = |v: serde_json::Value| aim::ground(v, &board, &projects);
+            let tell = |to: &str| aimed(serde_json::json!({ "verb": "tell", "to": to, "text": "B" }));
+            assert_eq!(tell("1").unwrap()["paneId"], "1");
+            assert_eq!(tell("SHOP").unwrap()["to"], "shop", "a name is enough when only one has it");
+            assert!(tell("2").is_none(), "words for an agent would be typed into a plain shell");
+            assert!(tell("twin").is_none(), "two share the name, so neither was meant for certain");
+            assert!(tell("9").is_none());
+            let start = |p: &str| aimed(serde_json::json!({ "verb": "start", "project": p, "task": "t" }));
+            assert_eq!(start("shop").unwrap()["project"]["path"], "/w/shop");
+            assert!(start("x").is_none() && start("/etc").is_none(), "only a known project, and only one of them");
+            assert_eq!(aimed(serde_json::json!({ "verb": "rename", "name": "n", "to": "2" })).unwrap()["paneId"], "2");
+            assert!(aimed(serde_json::json!({ "verb": "rename", "name": "n" })).unwrap().get("paneId").is_none());
+
+            let dir = std::env::temp_dir().join(format!("mars-aim-{}", std::process::id()));
+            std::fs::create_dir_all(dir.join("docs"))?;
+            std::fs::create_dir_all(dir.join("node_modules/dep"))?;
+            std::fs::write(dir.join("docs/plan.md"), "intro\n# The plan\n")?;
+            std::fs::write(dir.join("docs/bare.md"), "no heading")?;
+            std::fs::write(dir.join("node_modules/dep/README.md"), "# Not yours")?;
+            let docs = aim::docs(&[serde_json::json!({ "path": dir })], 10);
+            let mut titles: Vec<_> = docs.iter().map(|d| d.title.as_str()).collect();
+            titles.sort();
+            assert_eq!(titles, ["The plan", "bare.md"]);
+            let said = aim::digest(&board, &projects, &docs);
+            std::fs::remove_dir_all(&dir)?;
+            for want in ["[1] shop — agent, blocked", "waiting for an answer to: A or B?", "[2] Notes — terminal, no agent", "/a/x", "The plan"] {
+                assert!(said.contains(want), "the chat was not told {want:?}: {said}");
+            }
+            println!("[selfcheck] rover: the chat sees what is running, and an offer reaches only what is there ... PASS");
+        }
+
         {
             // A reboot's manifest must survive its own restore. The tick that refreshes
             // restore.json runs before the restored agents are up, and an unheld write there
@@ -10587,6 +10668,15 @@ fi
         assert_eq!(labelled.as_deref(), Some("sleep"),
             "an unwatched session's board never learned what its pane was running — the manager \
              reads this board and would have had to describe the workspace without naming it");
+        app.fg_commands.clear();
+        app.frame_tick = 1;
+        app.maybe_sample_foreground();
+        assert_eq!(app.fg_commands.get(&tid).map(String::as_str), Some("sleep"),
+            "a board that knows nothing yet waited its turn, and its agents could not be written to");
+        app.fg_commands.insert(tid, "before".into());
+        app.maybe_sample_foreground();
+        assert_eq!(app.fg_commands.get(&tid).map(String::as_str), Some("before"),
+            "every tick paid for a `ps`");
         println!("[selfcheck] rover: the board says what a pane is running ... PASS");
 
     // ── PUSH GATES ───────────────────────────────────────────────────────────────────────────

@@ -1066,6 +1066,51 @@ pub(crate) fn conversations_in(root: &std::path::Path, only: Option<&str>, limit
         .collect()
 }
 
+/// The project a folder belongs to: Claude keeps the separate copies it makes inside the project.
+fn project_of(cwd: &str) -> &str {
+    cwd.split("/.claude/worktrees/").next().unwrap_or(cwd)
+}
+
+/// Under git, so Claude can make a separate copy of it.
+pub fn in_git(dir: &std::path::Path) -> bool {
+    dir.ancestors().any(|d| d.join(".git").exists())
+}
+
+/// Where work can be started: the folders Claude was used in, last used first, or only `one`.
+pub fn projects(one: Option<&str>) -> Vec<serde_json::Value> {
+    let found = match one {
+        Some(p) => vec![(p.to_string(), 0)],
+        None => conversations(None, usize::MAX).into_iter().map(|c| (c.cwd, c.mtime)).collect(),
+    };
+    projects_from(found, &crate::session::claude_folders())
+}
+
+/// Whether Claude's settings say this folder, or one above it, was trusted. It makes no separate copy
+/// of one that was not. Unknown counts as trusted: Claude still asks for itself.
+pub(crate) fn trusted(settings: Option<&Value>, dir: &str) -> bool {
+    let Some(all) = settings.and_then(|v| v["projects"].as_object()) else { return true };
+    std::path::Path::new(dir).ancestors().any(|d| {
+        all.get(&*d.to_string_lossy()).is_some_and(|p| p["hasTrustDialogAccepted"] == true)
+    })
+}
+
+pub(crate) fn projects_from(found: Vec<(String, u64)>, running: &[String]) -> Vec<serde_json::Value> {
+    let settings = crate::sys::paths::home_dir()
+        .and_then(|h| std::fs::read_to_string(h.join(".claude.json")).ok())
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let mut seen = std::collections::HashSet::new();
+    found
+        .iter()
+        .map(|(cwd, at)| (project_of(cwd), at))
+        .filter(|(p, _)| seen.insert(p.to_string()) && std::path::Path::new(p).is_dir())
+        .map(|(p, at)| {
+            let agents = running.iter().filter(|r| std::path::Path::new(r).starts_with(p)).count();
+            serde_json::json!({ "path": p, "at": at, "git": in_git(std::path::Path::new(p)), "agents": agents,
+                "trusted": trusted(settings.as_ref(), p) })
+        })
+        .collect()
+}
+
 /// The folder a conversation ran in and the one it carried on as, or `None` when it is not one a
 /// person had.
 ///

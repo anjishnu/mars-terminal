@@ -83,6 +83,10 @@ pub enum ClientFrame {
     /// A person said which conversation this pane shows. On a connection of its own, so a session
     /// too old to know the frame drops that and not the phone's board.
     BindChat { pane: usize, chat: String },
+    /// Open a terminal in `cwd` and start Claude there on `task`, in a copy of its own when `copy`.
+    /// `id` is the asker's: a second frame with the same one is the same request, sent again
+    /// because its first answer was lost. On its own connection, as `BindChat` is.
+    StartWork { id: String, cwd: String, task: String, copy: bool },
     /// Open a file as a new tab in the running session (used by a nested
     /// `mars <file>` run from a terminal pane inside this session).
     Open { path: String },
@@ -1097,6 +1101,7 @@ enum SrvEvent {
     OpenFile(String),
     /// Hand a brief to the agent in a pane — refused unless that agent carries the worker scope.
     BindChat { pane: usize, chat: String },
+    StartWork { id: String, cwd: String, task: String, copy: bool },
     AssignBrief { pane: usize, brief: String },
     /// Mint a brief and set a planner drafting it — refused unless that agent carries the planner
     /// scope.
@@ -1974,6 +1979,10 @@ pub fn server_main(name: &str, file: Option<String>) -> Result<()> {
                 app.bind_chat(pane, chat);
                 app.needs_redraw = true;
             }
+            Ok(SrvEvent::StartWork { id, cwd, task, copy }) => {
+                app.start_work(id, cwd.into(), &task, copy);
+                app.needs_redraw = true;
+            }
             Ok(SrvEvent::AssignBrief { pane, brief }) => {
                 // THE ONE PLACE THIS CAN BE REFUSED, AND IT FAILS CLOSED.
                 //
@@ -2409,6 +2418,10 @@ fn client_connection(
         }
         Ok(ClientFrame::BindChat { pane, chat }) => {
             let _ = tx.send(SrvEvent::BindChat { pane: *pane, chat: chat.clone() });
+            return;
+        }
+        Ok(ClientFrame::StartWork { id, cwd, task, copy }) => {
+            let _ = tx.send(SrvEvent::StartWork { id: id.clone(), cwd: cwd.clone(), task: task.clone(), copy: *copy });
             return;
         }
         Ok(ClientFrame::Open { path }) => {
@@ -3117,6 +3130,16 @@ pub fn running() -> std::collections::HashMap<String, bool> {
     all.iter()
         .filter(|v| v["parkedJobId"].is_null())
         .filter_map(|v| Some((v["sessionId"].as_str()?.to_string(), on_screen(v))))
+        .collect()
+}
+
+/// The folder of every Claude running on this machine.
+pub fn claude_folders() -> Vec<String> {
+    records_dir()
+        .map(|d| records(&d).filter(live).filter(|v| v["parkedJobId"].is_null()).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|v| v["cwd"].as_str().map(str::to_string))
         .collect()
 }
 

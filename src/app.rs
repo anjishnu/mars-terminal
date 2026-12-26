@@ -309,6 +309,34 @@ pub struct Notice {
 #[derive(PartialEq, PartialOrd, Eq, Ord)]
 pub enum NoticeKind { Failure, Blocked, Info }
 
+/// Work a person started from their phone, on the terminal it runs in.
+struct Work {
+    /// Minted by the phone, which finds its row by it.
+    id: String,
+    at: std::time::Instant,
+    /// Claude was seen in the terminal.
+    came: std::cell::Cell<bool>,
+    sent: std::cell::Cell<bool>,
+}
+
+/// The task, where only this user can read it. The line that hands it to Claude deletes it.
+fn task_file(id: &str, task: &str) -> Option<std::path::PathBuf> {
+    let dir = crate::sys::paths::home_dir()?.join(".mars").join("tasks");
+    std::fs::create_dir_all(&dir).ok()?;
+    crate::sys::fsperm::restrict_dir(&dir).ok()?;
+    let file = dir.join(id);
+    std::fs::write(&file, task).ok()?;
+    Some(file)
+}
+
+/// The line typed into the new shell. It holds only the file's path, so nothing in the task is ever
+/// read as a command; `--` keeps a task like "doctor" or "-x" from being read as an option.
+pub(crate) fn work_line(file: &std::path::Path, copy: bool) -> String {
+    let f = format!("'{}'", file.display().to_string().replace('\'', "'\\''"));
+    let copy = if copy { " --worktree" } else { "" };
+    format!("claude{copy} -- \"$(cat {f}; rm -f {f})\"\r")
+}
+
 /// A cheap counts-and-flags snapshot taken at detach; diffed at reattach (W7).
 /// Deterministic — the facts (what exited, what changed) are the value; no LLM.
 #[derive(Default)]
@@ -505,6 +533,7 @@ pub struct App {
     /// What each pane is doing, read from its own records on a slow timer. Every view of a pane
     /// (row, tab label, briefing, alert) reads this, so none of them can disagree.
     pub facts: HashMap<TermId, crate::facts::Facts>,
+    works: HashMap<TermId, Work>,
     conversations: HashMap<TermId, crate::facts::Conversation>,
     /// An answer to "explain this pane", and when it came. The only summary a model writes.
     explained: HashMap<TermId, (String, u64)>,
@@ -705,6 +734,7 @@ impl App {
             ask_scroll: 0,
             bg_busy: false,
             facts: HashMap::new(),
+            works: HashMap::new(),
             conversations: HashMap::new(),
             explained: HashMap::new(),
             fg_commands: std::collections::HashMap::new(),
@@ -1175,6 +1205,9 @@ impl App {
                     // anything filed against a workspace is filed under.
                     if let Some(term) = self.terms.get(t) {
                         row["wid"] = serde_json::json!(term.wid);
+                        if let Some(w) = self.works.get(t) {
+                            row["work"] = serde_json::json!({ "id": w.id, "step": self.work_step(*t, w) });
+                        }
                         // Where the shell was born. The phone needs it to offer the RIGHT
                         // conversations when Mars could not work out which one a pane holds:
                         // Claude Code files transcripts under a slug of this path.
@@ -1338,6 +1371,8 @@ impl App {
         serde_json::json!({
             "session": self.session_name.clone().unwrap_or_default(),
             "rows": rows,
+            "startsWork": true, // answers `work.projects` and `work.start`
+            "chatActs": true, // its chat can offer `tell` and `start`, and it answers `docs.recent`
             "health": self.health.line(), // ambient host stats for the phone's console
             "cwd": cwd,
             "daemon": {
@@ -5697,12 +5732,63 @@ impl App {
     /// another pane. `restore_workspace` resumes by id precisely because that guess is unsafe.
     pub fn open_agent_pane(&mut self) {
         self.open_terminal();
+        self.type_first("claude\r");
+    }
+
+    /// Start Claude on a task somebody sent from their phone.
+    ///
+    /// The person at the desk keeps the tab they were in. The task reaches Claude through a file:
+    /// typed into the line, its quotes and line breaks would be the shell's to read.
+    pub fn start_work(&mut self, id: String, cwd: std::path::PathBuf, task: &str, copy: bool) {
+        if self.works.values().any(|w| w.id == id) {
+            return;
+        }
+        let Some(file) = task_file(&id, task) else {
+            self.status_msg = Some("Could not save the task sent from Rover".into());
+            return;
+        };
+        let project = cwd.file_name().map(|n| agent::kebab(&n.to_string_lossy()));
+        let was = (self.active_tab, self.mode.clone(), self.startup_cwd.replace(cwd));
+        self.new_tab();
+        if let (Some(name), Some(tab)) = (project.filter(|n| !n.is_empty()), self.tabs.last_mut()) {
+            tab.name = name;
+            self.named_tabs.insert(tab.id); // kept through a restart
+        }
+        self.open_terminal();
+        self.type_first(&work_line(&file, copy));
+        if let PaneContent::Terminal(t) = self.focused_pane().content {
+            self.works.insert(t, Work { id, at: std::time::Instant::now(), came: false.into(), sent: false.into() });
+        }
+        (self.active_tab, self.mode, self.startup_cwd) = was;
+    }
+
+    /// How far work started from a phone has come: `opening`, `starting`, `sent`, or `stuck`.
+    fn work_step(&self, t: TermId, w: &Work) -> &'static str {
+        // Its own conversation has a file only once Claude has the task. True from then on, also
+        // after Claude has exited.
+        if self.facts.get(&t).is_some_and(|f| f.from == "conversation") {
+            w.sent.set(true);
+        }
+        let front = self.fg_commands.get(&t);
+        let claude = front.is_some_and(|c| c.starts_with("claude"));
+        w.came.set(w.came.get() || claude);
+        match () {
+            _ if w.sent.get() => "sent",
+            _ if claude => "starting",
+            // It came and went without taking the task: refused, or told not to trust the folder.
+            _ if w.came.get() && front.is_none() => "stuck",
+            _ if w.at.elapsed().as_secs() < self.tuning.work_start_secs => "opening",
+            _ => "stuck",
+        }
+    }
+
+    fn type_first(&mut self, line: &str) {
         let id = self.focused_pane_id();
         let Some(PaneContent::Terminal(tid)) = self.panes.get(&id).map(|p| p.content.clone()) else {
             return;
         };
         if let Some(t) = self.terms.get_mut(&tid) {
-            t.send_bytes_marker_gated(b"claude\r");
+            t.send_bytes_marker_gated(line.as_bytes());
         }
     }
 
@@ -6976,7 +7062,9 @@ impl App {
         let ticks = (self.enrich_secs(self.tuning.foreground_sample_secs) * 1000
             / self.tuning.poll_interval_ms.max(1))
         .max(1);
-        if self.frame_tick % ticks != 0 {
+        // Knowing nothing yet, it does not wait its turn: until the first look, no agent on the
+        // board can be written to. A pane at its prompt costs no `ps`.
+        if self.frame_tick % ticks != 0 && !self.fg_commands.is_empty() {
             return;
         }
         let ids = self.rover_terminal_surfaces();
