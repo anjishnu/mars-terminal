@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Rover's chat can only read.** It was meant to look and suggest, but Claude was still handed every
+  tool it has, along with your connectors, and could message another agent without you pressing Send.
+  It now gets three: read a file, search, and list files.
+
 ## 0.7.13
 
 Every terminal keeps its own conversation, and its own size.
