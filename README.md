@@ -53,7 +53,7 @@ mars -s notes.md        # standalone mode: no session daemon, just edit
 mars help               # full CLI reference
 ```
 
-Sessions are the default, tmux-style: a bare `mars` gets a session that survives closing the
+Sessions are the default, tmux-style: `mars` or `mars new` gets a session that survives closing the
 window, named in three words like `probe-finds-ice` or `tug-into-orbit`. The first word is its
 handle: `mars attach probe`, or just `mars attach p`. Press any key to dismiss the startup banner.
 
@@ -107,6 +107,7 @@ closes, the SSH connection drops, or you just walk away.
 
 ```bash
 mars new work           # start (or re-attach) a session named "work"
+mars new                # start one and let Mars name it
 mars ls                 # what's running, and whether anything is attached
 mars attach             # reattach the most recent session
 mars attach work        # reattach a specific one

@@ -91,10 +91,10 @@ USAGE
   mars <COMMAND> [ARGS]
 
   By default every `mars` is a session: detachable, survives disconnects,
-  auto-named (a number first, then an AI label). See below to manage them.
+  auto-named (three words like probe-finds-ice). See below to manage them.
 
 SESSIONS  (work survives closed windows and disconnects)
-  mars new <name> [FILE]         start an explicitly-named session
+  mars new [name] [FILE]         start a named session — Mars names it if you don't
                                  (aliases: session, --session)
   mars attach [name]             reattach — most recent session if unnamed
                                  (aliases: a, resume, --resume)
@@ -506,9 +506,10 @@ fn main() -> Result<()> {
         }
         // Create-or-attach a named session.
         Some("new") | Some("session") | Some("--session") => {
-            let name = args
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("usage: mars new <name> [file]"))?;
+            let name = match args.next() {
+                Some(name) => name,
+                None => session::next_auto_name()?,
+            };
             // First session this machine ever makes: say Rover exists. Once, then never.
             session::mention_rover_once();
             return session::session_main(&name, args.next());
