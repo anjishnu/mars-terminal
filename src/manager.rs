@@ -4044,6 +4044,13 @@ fn remember_chat_thread(session: &str, thread: &str, ts: u64) {
     }
 }
 
+/// Read-only. The chat reaches this machine from a phone over a public tunnel, so it gets to LOOK
+/// and nothing else; every effect is a proposal the engineer taps. `--tools` is what limits it:
+/// `--allowedTools` only skips the permission prompt, and left the chat able to message other
+/// agents. The user's connectors are tools too, and only `--strict-mcp-config` leaves them out.
+pub const CHAT_LIMITS: [&str; 5] =
+    ["--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob", "--strict-mcp-config"];
+
 /// One chat turn, streamed. `on_delta` is called with the answer so far as it arrives.
 ///
 /// Blocking and one-shot per message, exactly like a manager run — the agent's memory is on disk
@@ -4079,10 +4086,7 @@ pub fn rover_chat_stream(
         .arg("--output-format").arg("stream-json")
         .arg("--include-partial-messages")
         .arg("--verbose")
-        // Read-only. The chat reaches this machine from a phone over a public tunnel, so it gets
-        // to LOOK and nothing else; every effect is a proposal the engineer taps. An allow-list
-        // rather than a deny-list, so a new tool in a future Claude Code is not silently granted.
-        .arg("--allowedTools").arg("Read,Grep,Glob")
+        .args(CHAT_LIMITS)
         // The same model the manager runs, at the same effort — one agent, one brain, and no
         // reason for the two halves of Rover to reason differently about the same machine.
         //

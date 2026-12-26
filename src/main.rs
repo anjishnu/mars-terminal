@@ -1938,6 +1938,9 @@ fn selfcheck() -> Result<()> {
         let at = |flag: &str| a.iter().position(|x| x == flag).and_then(|i| a.get(i + 1)).cloned();
         assert_eq!(at("--tools").as_deref(), Some(""), "tools are not switched off");
         assert_eq!(at("--setting-sources").as_deref(), Some(""), "user settings would load");
+        let chat = manager::CHAT_LIMITS;
+        assert!(chat.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]), "Rover's chat can do more than read");
+        assert!(chat.contains(&"--strict-mcp-config"), "Rover's chat can use the user's connectors");
         assert!(claude_cli::SCRUB.contains(&"ANTHROPIC_API_KEY"));
         let err = claude_cli::parse_result(&serde_json::json!({"is_error": true, "result": "Not logged in · Please run /login"}))
             .unwrap_err();
