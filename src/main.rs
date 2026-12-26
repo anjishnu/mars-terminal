@@ -8535,36 +8535,75 @@ fi
             }
         }
         println!("[selfcheck] timeline: a transcript becomes rows, and bookkeeping leaves no trace ... PASS");
-        // A CONVERSATION FROM ANOTHER DIRECTORY IS REFUSED. Discovery reads an id out of the
-        // process table and nothing downstream ever asked whether it belonged to the pane — so a
-        // pane could hold a real transcript of somebody else's work, which from the outside looks
-        // exactly like a pane that has stopped updating.
+        // ONE LINK, FROM CLAUDE'S OWN LIVE RECORDS. Shapes copied from Claude Code 2.1.358; the pids
+        // are real processes, because the start-time check asks the system about them.
+        #[cfg(unix)]
         {
-            use session::conversation_belongs as belongs;
-            let here = "/Users/x/Mars-Mission";
-            assert!(belongs("id", Some(here), here), "the pane's own conversation must be kept");
-            assert!(!belongs("id", Some("/Users/x/Nourish"), here),
-                "a conversation recorded against another directory must be refused");
-            // Sibling, not parent: Claude Code files these separately and so must we.
-            assert!(!belongs("id", Some("/Users/x/Mars-Mission/mars-rover"), here),
-                "a subdirectory is a different project, not the same one");
-            // Not yet filed: absence of evidence is not evidence, or every agent pane would meet a
-            // picker in the seconds before its first write.
-            assert!(belongs("no-such-conversation-id", None, here),
-                "an unfiled conversation cannot disagree and must not be refused");
-            // THE DOT. `timeline.rs` mapped `/` and left `.` alone, so any dotted path produced a
-            // name matching no directory — and the candidate list, finding nothing, widened to
-            // every conversation on the machine.
-            assert_eq!(crate::conv::project_slug("/Users/x/.mars/manager"), "-Users-x--mars-manager",
-                "a dot is encoded like a slash; the double dash is not a typo");
-            assert_eq!(crate::conv::project_slug("/Users/x/Mars-Mission/"),
-                crate::conv::project_slug("/Users/x/Mars-Mission"),
-                "a trailing slash must not make a directory a different project");
+            let dir = std::env::temp_dir().join(format!("mars-link-{}", std::process::id()));
+            std::fs::create_dir_all(&dir)?;
+            let mut other = std::process::Command::new("sleep").arg("60").spawn()?;
+            let (window, bg) = (std::process::id() as i32, other.id() as i32);
+            let born = |pid: i32| {
+                let ps = std::process::Command::new("ps")
+                    .args(["-o", "lstart=", "-p", &pid.to_string()])
+                    .env("TZ", "UTC")
+                    .env("LC_ALL", "C")
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&ps.stdout).trim().to_string()
+            };
+            let put = |pid: i32, more: serde_json::Value| {
+                let mut v = serde_json::json!({ "pid": pid, "procStart": born(pid), "cwd": "/w/burner", "status": "idle" });
+                v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                std::fs::write(dir.join(format!("{pid}.json")), v.to_string()).unwrap();
+            };
+            let ask = |line: &str| session::link_in(&dir, window, "/w", || line.to_string());
+            let chat = |line: &str| ask(line).map(|l| l.chat);
+
+            put(window, serde_json::json!({ "sessionId": "old" }));
+            let l = ask("claude").expect("`cd burner && claude` must link");
+            assert_eq!((l.chat.as_str(), l.cwd.as_str()), ("old", "/w/burner"), "and say where Claude runs");
+
+            put(window, serde_json::json!({ "sessionId": "old", "parkedJobId": "j1" }));
+            assert!(ask("claude").is_err(), "a parked window's own conversation is stale, never the answer");
+            put(bg, serde_json::json!({ "sessionId": "real", "jobId": "j1", "status": "busy" }));
+            let l = ask("claude").expect("follow the job");
+            assert_eq!((l.chat.as_str(), l.status.as_str()), ("real", "busy"), "with the job's own status");
+            put(bg, serde_json::json!({ "sessionId": "real", "jobId": "j1", "unwatched": true }));
+            assert!(ask("claude").is_err(), "the window shows something else now");
+
+            std::fs::remove_file(dir.join(format!("{window}.json")))?;
+            put(bg, serde_json::json!({ "sessionId": "real", "jobId": "j1" }));
+            assert_eq!(chat("/usr/local/bin/claude attach j1").as_deref(), Ok("real"), "attach writes no record");
+            assert!(chat("claude attach j2").is_err(), "another job is not this one");
+            assert!(chat("claude agents").is_err(), "the list is not a conversation");
+            assert_eq!(chat("tmux attach j1"), Err(session::NOT_CLAUDE), "only Claude's own attach counts");
+
+            // Left behind by a dead process whose pid was reused.
+            put(window, serde_json::json!({ "sessionId": "old", "procStart": "Mon Jan  1 00:00:00 2001" }));
+            assert!(ask("claude").is_err(), "a stale record must not answer for a live process");
+            // Too old to record a start time: the folder decides.
+            put(window, serde_json::json!({ "sessionId": "old", "procStart": null }));
+            assert!(ask("claude").is_err(), "another folder is refused");
+            put(window, serde_json::json!({ "sessionId": "old", "procStart": null, "cwd": "/w" }));
+            assert_eq!(chat("claude").as_deref(), Ok("old"));
+            put(window, serde_json::json!({ "sessionId": "x\rid" }));
+            assert!(ask("claude").is_err(), "a payload is not an id");
+            other.kill().ok();
+            other.wait().ok();
+            std::fs::remove_dir_all(&dir).ok();
         }
+        // THE DOT. `timeline.rs` mapped `/` and left `.` alone, so any dotted path matched no
+        // directory, and the candidate list widened to every conversation on the machine.
+        assert_eq!(crate::conv::project_slug("/Users/x/.mars/manager"), "-Users-x--mars-manager",
+            "a dot is encoded like a slash; the double dash is not a typo");
+        assert_eq!(crate::conv::project_slug("/Users/x/Mars-Mission/"),
+            crate::conv::project_slug("/Users/x/Mars-Mission"),
+            "a trailing slash must not make a directory a different project");
         println!("[selfcheck] timeline: an unreadable transcript says so, never 'not started' ... PASS");
         println!("[selfcheck] timeline: a deeper window is the same tail, reaching further ... PASS");
         println!("[selfcheck] timeline: history is read in turns, kept once read, and never taken on trust ... PASS");
-        println!("[selfcheck] conv: a conversation from another directory is refused ... PASS");
+        println!("[selfcheck] conv: one link, from Claude's own live records, or none ... PASS");
         println!("[selfcheck] manager: a workspace id outlives the daemon that minted it ... PASS");
         println!("[selfcheck] manager: a name is suggested once, then the rename itself silences it ... PASS");
         // Timing is derived from artifact mtimes, so a run's phases can be read off without the
@@ -9677,7 +9716,7 @@ fi
             assert!(!session::valid_chat_id(&"a".repeat(65)), "bounded");
 
             // And the seam is WIRED: a predicate nothing calls is decoration. Read a manifest
-            // carrying a payload and assert it comes back disarmed, degraded to `--continue`.
+            // carrying a payload and assert it comes back disarmed.
             let root = manager::sessions_root().expect("sessions root");
             let dir = root.join("__selfcheck_restore__");
             std::fs::create_dir_all(&dir)?;
@@ -9696,12 +9735,9 @@ fi
         println!("[selfcheck] restore: a chat id cannot carry a command ... PASS");
 
         {
-            // `--continue` resumes the most recent conversation IN A DIRECTORY. For one pane that
-            // is a fair guess; for three in the same repo it silently produced three copies of ONE
-            // thread and lost the other two — and a wrong conversation looks exactly like a right
-            // one, so it is found days later. Ration it: one per directory, never for a pane whose
-            // id is known.
-            use session::AgentStart::{Bare, Continue, Resume};
+            // A wrong conversation looks exactly like a right one, so it is found days later. An
+            // agent comes back by id or as a shell; `claude --continue` is never typed.
+            use session::AgentStart::{Bare, Resume};
             let p = |cwd: &str, agent: bool, chat: Option<&str>| session::RestoredPane {
                 wid: format!("1-{}", cwd.trim_matches('/')),
                 cwd: cwd.to_string(),
@@ -9710,55 +9746,19 @@ fi
                 name: None,
             };
             let plan = session::restore_plan(&[
-                p("/repo", true, Some("aaaa-bbbb")),   // known id — exact
-                p("/repo", true, None),                // first guess in /repo
-                p("/repo", true, None),                // would reopen the pane above's thread
-                p("/other", true, None),               // a different directory gets its own guess
-                p("/repo", false, None),               // not an agent at all
-                p("/repo", true, Some("x\rid")),       // a payload id is not an id
+                p("/repo", true, Some("aaaa-bbbb")),
+                p("/other", true, None),
+                p("/repo", false, None),
+                p("/fresh", true, Some("x\rid")),
+                p("/repo", true, Some("aaaa-bbbb")),
             ]);
             assert_eq!(plan[0], Resume("aaaa-bbbb".into()), "a known id resumes exactly");
-            // /repo has an exact resume, so nothing there may guess: `--continue` picks by
-            // recency and would land on the conversation pane 0 just reopened.
-            assert_eq!(plan[1], Bare, "no guessing beside an exact resume");
-            assert_eq!(plan[2], Bare, "and certainly not twice");
-            assert_eq!(plan[3], Continue, "a directory with no resume may still guess, once");
-            assert_eq!(plan[4], Bare, "a shell pane starts no agent");
-            // A refused id makes the pane a guesser, and /repo is closed to guesses.
-            assert_eq!(plan[5], Bare, "a refused id does not get its own exemption");
-            assert_eq!(
-                session::restore_plan(&[p("/fresh", true, Some("x\rid"))])[0],
-                Continue,
-                "but a refused id does fall back rather than resuming garbage"
-            );
-            // A pane with a known id must not spend the directory's one guess.
-            // Observed on a real reboot: pane 0 resumed a known conversation, pane 2 guessed with
-            // `--continue`, and the guess landed on the very conversation pane 0 had just reopened
-            // — because resuming it made it the most recent in that directory. A guess is only
-            // safe where nothing is being resumed by name.
-            let plan2 = session::restore_plan(&[p("/repo", true, Some("aaaa")), p("/repo", true, None)]);
-            assert_eq!(plan2[1], Bare, "no guessing in a directory where a conversation is resumed");
-            assert_eq!(
-                session::restore_plan(&[p("/repo", true, Some("aaaa")), p("/other", true, None)])[1],
-                Continue,
-                "a different directory is still free to guess"
-            );
-
-            // Taken from the live manifest on this machine: ONE conversation id recorded against
-            // two of four agent panes. Resuming both reopens one thread twice — the same wrong
-            // outcome as the unrationed `--continue`, through a different door.
-            let dup = session::restore_plan(&[
-                p("/repo", true, Some("9ef23227")),
-                p("/repo", true, None),
-                p("/repo", true, Some("9ef23227")),
-                p("/rover", true, None),
-            ]);
-            assert_eq!(dup[0], Resume("9ef23227".into()), "the first claimant keeps the id");
-            assert_eq!(dup[1], Bare, "no guessing beside it");
-            assert_eq!(dup[2], Bare, "a second pane must not reopen the same conversation");
-            assert_eq!(dup[3], Continue, "a different directory is unaffected");
+            assert_eq!(plan[1], Bare, "no id, no guess, even alone in its folder");
+            assert_eq!(plan[2], Bare, "a shell pane starts no agent");
+            assert_eq!(plan[3], Bare, "a payload is not an id");
+            assert_eq!(plan[4], Bare, "a second pane must not reopen the same conversation");
         }
-        println!("[selfcheck] restore: one directory, one guess ... PASS");
+        println!("[selfcheck] restore: by id or not at all ... PASS");
 
         {
             // The doorman's identity seam: a session's DIRECTORY is durable, its name is not.
@@ -10078,28 +10078,6 @@ fi
                 assert!(!again.is_empty(), "an unfolded delta is shown again, never dropped");
                 assert!(conv::transcript_for("no-such-conversation-id").is_none());
 
-                // AN ASSIGNMENT HAS TO BE FALSIFIABLE, AND THE TEST CANNOT BE A CLOCK.
-                //
-                // A pane asserts which conversation it holds when Mars typed `--resume <id>` into
-                // it, and that assertion outranked the process table. When the resume did not take
-                // — the agent came up in a fresh conversation, which is what a restart produced in
-                // practice — the pane went on naming a transcript that had stopped, and the
-                // timeline showed a real transcript of the wrong thread.
-                //
-                // The first test written for this compared the transcript's mtime against the
-                // daemon's start, and it does not work: the PREVIOUS daemon's dying agent flushes
-                // its last lines a few seconds after the new one starts. Measured here — daemon up
-                // at 10:00:10, the dead conversation's final write at 10:00:16 — which is enough to
-                // make a stopped thread pass. Growth in bytes has no such window.
-                let len = conv::transcript_len(&id);
-                assert!(len > 0, "a real transcript has a length");
-                assert!(conv::transcript_len(&id) > len.saturating_sub(1),
-                    "a mark shorter than the file must register as growth — this is the call site's
-                     shape, and it is what says the resume took");
-                assert!(!(conv::transcript_len(&id) > len),
-                    "a transcript that has not grown past its own mark must not hold the claim");
-                assert_eq!(conv::transcript_len("no-such-conversation-id"), 0,
-                    "a conversation with no transcript has no length, and so can never grow");
             }
             std::fs::remove_dir_all(&dir).ok();
         }

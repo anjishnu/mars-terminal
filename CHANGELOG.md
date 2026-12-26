@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A terminal keeps its Claude conversation.** Mars lost it when Claude was started in another
+  folder or its conversation moved to the background, and could show an old copy instead. The board,
+  Rover and restart now share one answer, read from Claude's own live records. When those do not
+  say, the row says why.
+- **A restart never opens a guess.** An agent comes back in its own conversation, in the folder it
+  ran in, or as a plain shell. Mars no longer types `claude --continue`.
+
 ## 0.7.12
 
 Every row says what its pane is doing, from the record instead of a model's guess.
