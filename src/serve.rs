@@ -4222,11 +4222,16 @@ fn handle_client_msg(
                 // hundred megabytes, and everything else this connection carries would wait.
                 let tx = tx.clone();
                 std::thread::spawn(move || {
+                    let folder = crate::timeline::folder_of(&chat);
                     let reply = match crate::timeline::history_for(&chat, before, turns) {
                         Some(Ok(h)) => serde_json::json!({
                             "t": "agent.history", "paneId": pane, "chat": chat,
                             "from": h.from, "before": h.before, "total": h.total,
-                            "turns": h.turns.iter().map(crate::timeline::turn_json).collect::<Vec<_>>(),
+                            "turns": h.turns.iter().map(|t| {
+                                let mut j = crate::timeline::turn_json(t);
+                                j["made"] = serde_json::json!(made(t, folder.as_deref()));
+                                j
+                            }).collect::<Vec<_>>(),
                         }),
                         Some(Err(e)) => serde_json::json!({
                             "t": "agent.history", "paneId": pane, "chat": chat, "turns": [],
@@ -4780,6 +4785,8 @@ const MANAGER_STALE_SECS: u64 = 2700;
 /// A read is capped to this many lines so a huge file can't blow the WS frame / phone; the
 /// payload carries `truncated:true` past it. A transport safety bound, not an editor knob.
 const FS_READ_MAX_LINES: usize = 20_000;
+/// The same bound for a picture, which goes whole or not at all.
+const FS_PICTURE_MAX: u64 = 4 * 1024 * 1024;
 
 fn fs_home() -> PathBuf {
     crate::sys::paths::home_dir().unwrap_or_else(|| PathBuf::from("/"))
@@ -4911,6 +4918,24 @@ fn resolve_path_in(base: Option<&std::path::Path>, raw: &str) -> std::io::Result
         ));
     }
     Ok(resolved)
+}
+
+/// What a turn made besides its edits: the files its words point at that are there, can be opened from
+/// the phone and were written since it was asked, and the Claude pages it gave a link to.
+pub fn made(t: &crate::timeline::Turn, folder: Option<&Path>) -> Vec<String> {
+    let own = |m: String| {
+        if m.starts_with("https://") {
+            return Some(m);
+        }
+        if folder.is_none() && !m.starts_with(['/', '~']) {
+            return None;
+        }
+        let path = resolve_path_in(folder, &m).ok()?;
+        let md = std::fs::metadata(&path).ok()?;
+        let path = path.display().to_string();
+        (md.is_file() && mtime_secs(&md) >= t.at? && !t.edited.contains(&path)).then_some(path)
+    };
+    crate::timeline::mentions(&t.said).into_iter().filter_map(own).collect()
 }
 
 fn mtime_secs(md: &std::fs::Metadata) -> u64 {
@@ -5147,18 +5172,44 @@ fn manager_archive_json(day: &str, session: &str) -> String {
     .to_string()
 }
 
-fn fs_read_json(raw: &str) -> String {
+pub fn fs_read_json(raw: &str) -> String {
     let path = match resolve_path(raw) {
         Ok(p) => p,
         Err(e) => return fs_error_json(raw, io_code(&e), &e.to_string()),
     };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) => return fs_error_json(&path.display().to_string(), io_code(&e), &e.to_string()),
-    };
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let ext = path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-    let mtime = std::fs::metadata(&path).map(|m| mtime_secs(&m)).unwrap_or(0);
+    let (mtime, size) = std::fs::metadata(&path).map(|m| (mtime_secs(&m), m.len())).unwrap_or((0, 0));
+    let failed = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::InvalidData => {
+            fs_error_json(&path.display().to_string(), "unreadable", "Rover can show text and pictures, and this is neither")
+        }
+        _ => fs_error_json(&path.display().to_string(), io_code(&e), &e.to_string()),
+    };
+    let mime = match ext.to_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => "",
+    };
+    if !mime.is_empty() {
+        if size > FS_PICTURE_MAX {
+            return fs_error_json(&path.display().to_string(), "toobig", "this picture is too large to send");
+        }
+        return match std::fs::read(&path) {
+            Ok(bytes) => serde_json::json!({
+                "t": "fs.file", "path": path.display().to_string(), "name": name, "lang": ext, "mtime": mtime,
+                "lines": [], "image": format!("data:{mime};base64,{}", B64.encode(bytes)),
+            })
+            .to_string(),
+            Err(e) => failed(e),
+        };
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => return failed(e),
+    };
     let truncated = text.lines().count() > FS_READ_MAX_LINES;
     let body = if truncated {
         text.lines().take(FS_READ_MAX_LINES).collect::<Vec<_>>().join("\n")

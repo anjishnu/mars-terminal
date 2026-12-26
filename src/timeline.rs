@@ -683,6 +683,39 @@ pub fn turn_json(t: &Turn) -> Value {
     })
 }
 
+/// Files a person would want to look at, by their endings. An agent often makes these by running
+/// something, so no edit names them.
+const LOOKED_AT: [&str; 14] =
+    ["png", "jpg", "jpeg", "gif", "webp", "svg", "pdf", "html", "md", "txt", "csv", "json", "mp4", "webm"];
+const PAGES: [&str; 2] = ["https://claude.ai/artifact/", "https://claude.ai/code/artifact/"];
+
+/// The files of those kinds and the Claude pages an agent's words point at, in the order said.
+pub fn mentions(said: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let apart = |c: char| c.is_whitespace() || "()[]<>{}\"'`*|,;“”".contains(c);
+    for word in said.iter().flat_map(|s| s.split(apart)) {
+        let word = word.trim_end_matches(['.', ':', '!', '?']);
+        let page = PAGES.iter().any(|p| word.len() > p.len() && word.starts_with(p));
+        // "report.md:12" is a line of report.md.
+        let word = if page { word } else { word.split(':').next().unwrap_or("") };
+        let file = std::path::Path::new(word)
+            .extension()
+            .is_some_and(|e| LOOKED_AT.contains(&e.to_string_lossy().to_lowercase().as_str()));
+        if (page || file) && !out.iter().any(|o| o == word) {
+            out.push(word.to_string());
+        }
+    }
+    out
+}
+
+/// The folder a conversation is working in now, which is what a bare file name in it is under.
+pub fn folder_of(chat: &str) -> Option<std::path::PathBuf> {
+    tail_text(&crate::conv::transcript_for(chat)?, 64 * 1024).lines().rev().find_map(|l| {
+        let v: Value = serde_json::from_str(l).ok()?;
+        v["cwd"].as_str().map(std::path::PathBuf::from)
+    })
+}
+
 fn turn_from(v: &Value) -> Option<Turn> {
     let strs = |k: &str| v[k].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default();
     Some(Turn {

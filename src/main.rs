@@ -8442,6 +8442,13 @@ fi
                 assert_eq!(mid.turns[1].failed, 1, "a call that failed is counted as one");
                 assert_eq!(mid.turns[3].edited, ["/src/a.rs"], "and a file written to is named");
                 assert!(mid.turns.iter().all(|t| !t.open));
+                let said = |s: &str| timeline::mentions(&[s.to_string()]);
+                assert_eq!(
+                    said("Saved **docs/chart.png** and [the report](~/out/report.md:12). See app.rs, v1.2 and https://claude.ai/artifact/Ab12."),
+                    ["docs/chart.png", "~/out/report.md", "https://claude.ai/artifact/Ab12"],
+                    "what there is to look at is picked out of the words, and code and numbers are not"
+                );
+                assert!(said("https://example.com/a.png and https://claude.ai/artifact/").is_empty(), "another site's file is not on this machine");
                 let first = read(Some(mid.from), 5)?;
                 assert_eq!(asks(&first), ["ask 0", "ask 1"], "the oldest read holds what is left");
                 assert_eq!(first.from, 0, "and says it is the beginning");
@@ -10243,6 +10250,26 @@ fi
                 serve::resolve_path_in_for_test(Some(&base), "../../../etc/hosts").is_err(),
                 "a base cannot be used to climb out of $HOME"
             );
+            // What a turn made: named in its words, there, and written since it was asked.
+            std::fs::write(base.join("docs/chart.PNG"), [0x89, b'P', b'N', b'G', 0xff])?;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+            let turn = |at: u64, edited: Vec<String>| timeline::Turn {
+                at: Some(at),
+                said: vec!["Wrote docs/design.md, docs/chart.PNG and docs/gone.md. https://claude.ai/artifact/Ab12".into()],
+                edited,
+                ..Default::default()
+            };
+            let real = |f: &str| base.join(f).canonicalize().map(|p| p.display().to_string());
+            let (design, chart, page) = (real("docs/design.md")?, real("docs/chart.PNG")?, "https://claude.ai/artifact/Ab12".to_string());
+            assert_eq!(serve::made(&turn(now - 60, vec![]), Some(&base)), [design.clone(), chart.clone(), page.clone()]);
+            assert_eq!(serve::made(&turn(now - 60, vec![design]), Some(&base)), [chart.clone(), page.clone()], "an edit is not named twice");
+            assert_eq!(serve::made(&turn(now + 60, vec![]), Some(&base)), [page.clone()], "a file older than the request was only read");
+            assert_eq!(serve::made(&turn(now - 60, vec![]), None), [page], "with no folder a bare name is nobody's");
+            let shown: serde_json::Value = serde_json::from_str(&serve::fs_read_json(&chart))?;
+            assert_eq!(shown["image"], "data:image/png;base64,iVBOR/8=", "a picture goes whole: {shown}");
+            std::fs::write(base.join("docs/clip.bin"), [0xff, 0xfe, 0x00])?;
+            let other: serde_json::Value = serde_json::from_str(&serve::fs_read_json(&real("docs/clip.bin")?))?;
+            assert_eq!(other["code"], "unreadable", "and what is neither text nor a picture says so");
             std::fs::remove_dir_all(&base).ok();
         }
         println!("[selfcheck] paths: a session-relative offer resolves ... PASS");

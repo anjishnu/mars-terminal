@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.15
+
+See what an agent made, from your phone.
+
+### Added
+
+- **Rover can show what an agent made.** Past turns now carry the files and Claude pages the agent
+  made by running something, as well as the ones it edited.
+- **Rover can open pictures.** PNG, JPEG, GIF and WebP files up to 4 MB.
+
 ## 0.7.14
 
 Rover's chat can act, but only when you press the button.
