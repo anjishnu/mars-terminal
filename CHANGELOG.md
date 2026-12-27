@@ -9,6 +9,11 @@ Close a workspace from your phone.
 - **Rover can close a workspace.** Mars refuses if something in it is still working, or if it is the
   last one in the session.
 
+### Fixed
+
+- **Claude's own summary is no longer shown as your request.** After a long conversation was
+  shortened, a row could say you had asked for the summary's opening words.
+
 ## 0.7.15
 
 See what an agent made, from your phone.

@@ -261,7 +261,10 @@ impl Conversation {
                     return;
                 }
                 self.mid_turn = true;
-                if person && v["isMeta"].as_bool() != Some(true) {
+                // Claude Code's own summary of a shortened conversation carries no sender, and does not
+                // always open with the same words. The flag is what says so.
+                let recap = v["isCompactSummary"].as_bool() == Some(true);
+                if person && !recap && v["isMeta"].as_bool() != Some(true) {
                     self.ask = tidy(&text, 140);
                     self.last = Last::Asked;
                 }
