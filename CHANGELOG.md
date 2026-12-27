@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.16
+
+Close a workspace from your phone.
+
+### Added
+
+- **Rover can close a workspace.** Mars refuses if something in it is still working, or if it is the
+  last one in the session.
+
 ## 0.7.15
 
 See what an agent made, from your phone.

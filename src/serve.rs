@@ -4145,6 +4145,20 @@ fn handle_client_msg(
                 let _ = tx.send(serde_json::json!({ "t": "work.refused", "id": id, "why": why }).to_string());
             }
         }
+        // Close a workspace. The phone has already waited out its own Undo before it asks.
+        Some("workspace.close") => {
+            let id = v.get("paneId").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            let wid = v.get("wid").and_then(|x| x.as_str()).map(str::to_string);
+            let (tx, socket) = (tx.clone(), socket.to_path_buf());
+            std::thread::spawn(move || {
+                let why = match id.parse() {
+                    Ok(pane) => session::close_workspace_at(&socket, pane, wid)
+                        .unwrap_or_else(|| "This session did not answer.".into()),
+                    Err(_) => "That workspace has changed since you looked.".into(),
+                };
+                let _ = tx.send(serde_json::json!({ "t": "workspace.closed", "paneId": id, "why": why }).to_string());
+            });
+        }
         // The agent conversation as rows, for the phone's timeline lens.
         //
         // The CHAT ID COMES FROM THE CLIENT, and that is safe for exactly one reason: it flows
