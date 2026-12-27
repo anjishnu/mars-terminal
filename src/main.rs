@@ -4221,6 +4221,50 @@ fi
                 assert!(boards > 0, "no board pushes arrived after the ghost rename");
             }
 
+            // Closing a workspace from a phone. There is no confirm to answer over the wire, so each
+            // refusal here is the only thing standing between a swipe and lost work.
+            {
+                fn rows(b: serde_json::Value) -> Vec<serde_json::Value> {
+                    b["rows"].as_array().cloned().unwrap_or_default()
+                }
+                let close = |r: &serde_json::Value, wid: Option<String>| {
+                    let pane = r["paneId"].as_str().and_then(|s| s.parse().ok()).expect("row without a pane");
+                    session::close_workspace_at(&bpath, pane, wid).expect("the session did not answer a close")
+                };
+                let wid = |r: &serde_json::Value| r["wid"].as_str().map(str::to_string);
+                let mut wait = |what: &str, ok: &dyn Fn(&[serde_json::Value]) -> bool| {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                    while std::time::Instant::now() < deadline {
+                        if let Some(rs) = next_board(&mut sub_r, 2).map(rows).filter(|rs| ok(rs)) {
+                            return rs;
+                        }
+                    }
+                    panic!("no board where {what}");
+                };
+                let before = wait("anything is open", &|rs| !rs.is_empty());
+                assert_eq!(before.len(), 1, "fixture no longer starts with one workspace");
+                assert!(close(&before[0], wid(&before[0])).contains("last workspace"), "a phone closed the last workspace");
+
+                session::write_frame(&mut sub_w, &session::ClientFrame::NewTerminal)?;
+                let two = wait("a second workspace opened", &|rs| rs.len() == 2);
+                let new = two.iter().find(|r| r["paneId"] != before[0]["paneId"]).expect("no new row").clone();
+                let pane: usize = new["paneId"].as_str().unwrap().parse()?;
+                assert!(close(&new, Some("someone-else".into())).contains("changed"), "closed a workspace by a reused pane number");
+
+                let busy = "while :; do echo working; sleep 0.1; done\n";
+                session::write_frame(&mut sub_w, &session::ClientFrame::PaneInput { pane, data: busy.into() })?;
+                let is_new = |r: &serde_json::Value| r["paneId"] == new["paneId"];
+                wait("the new workspace is working", &|rs| rs.iter().any(|r| is_new(r) && r["verdict"] == "running"));
+                assert!(close(&new, wid(&new)).contains("still working"), "closed a workspace that was working");
+
+                session::write_frame(&mut sub_w, &session::ClientFrame::PaneInput { pane, data: "\u{3}".into() })?;
+                wait("the new workspace is quiet", &|rs| rs.iter().any(|r| is_new(r) && r["verdict"] != "running"));
+                assert_eq!(close(&new, wid(&new)), "", "a quiet workspace would not close");
+                let left = wait("it has gone", &|rs| rs.len() == 1);
+                assert_eq!(left[0]["wid"], before[0]["wid"], "closed the wrong workspace");
+                assert_eq!(close(&new, wid(&new)), "", "closing one that is already gone is not a failure");
+            }
+
             // Task 4: a session's IDENTITY survives a rename, and can be found by it.
             //
             // The bug this closes: `mars serve` captured a socket PATH at startup, the socket is

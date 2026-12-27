@@ -1372,6 +1372,7 @@ impl App {
             "session": self.session_name.clone().unwrap_or_default(),
             "rows": rows,
             "startsWork": true, // answers `work.projects` and `work.start`
+            "closesWork": true, // answers `workspace.close`
             "chatActs": true, // its chat can offer `tell` and `start`, and it answers `docs.recent`
             "health": self.health.line(), // ambient host stats for the phone's console
             "cwd": cwd,
@@ -3204,6 +3205,35 @@ impl App {
         if self.tab().hidden {
             self.rotate_tab(1);
         }
+    }
+
+    /// Close the workspace that owns `pane`, asked for from a phone. There is nobody at the desk to
+    /// confirm it, so what the desk would ask about is refused instead: work in progress, and the
+    /// last workspace, which would end the session. One that is already gone is closed.
+    pub fn close_workspace(&mut self, pane: PaneId, wid: Option<&str>) -> Result<(), &'static str> {
+        let Some(idx) = self.tabs.iter().position(|t| t.layout.pane_ids().contains(&pane)) else {
+            return Ok(());
+        };
+        let here = match self.panes.get(&pane).map(|p| &p.content) {
+            Some(PaneContent::Terminal(t)) => self.terms.get(t).map(|t| t.wid.as_str()),
+            _ => None,
+        };
+        if here != wid {
+            return Err("That workspace has changed since you looked.");
+        }
+        if self.tabs[idx].hidden || self.is_last_workspace(idx) {
+            return Err("It is the last workspace, and closing it would end the session.");
+        }
+        let busy = |p: &PaneId| self.pane_verdict(*p) == crate::briefing::Verdict::Running;
+        if self.tabs[idx].layout.pane_ids().iter().any(busy) {
+            return Err("Something in it is still working.");
+        }
+        let was_active = idx == self.active_tab;
+        self.remove_tab(idx);
+        if was_active {
+            self.mode = self.mode_for_focused_pane();
+        }
+        Ok(())
     }
 
     /// Close one pane wherever it is, with no confirm: its workspace goes with it when it was the

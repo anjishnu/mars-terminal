@@ -87,6 +87,11 @@ pub enum ClientFrame {
     /// `id` is the asker's: a second frame with the same one is the same request, sent again
     /// because its first answer was lost. On its own connection, as `BindChat` is.
     StartWork { id: String, cwd: String, task: String, copy: bool },
+    /// Close the workspace that owns `pane`, and answer with `Exit`: an empty message when it is
+    /// gone, else why it stays. `wid` is the workspace the asker was looking at: a pane number is
+    /// used again after a restart, and closing the wrong one cannot be undone. On its own
+    /// connection, as `BindChat` is.
+    CloseWorkspace { pane: usize, wid: Option<String> },
     /// Open a file as a new tab in the running session (used by a nested
     /// `mars <file>` run from a terminal pane inside this session).
     Open { path: String },
@@ -668,16 +673,30 @@ pub fn live_sockets() -> Vec<(String, PathBuf)> {
 /// started by a Mars that does not know the question.
 #[cfg(feature = "web")]
 pub fn board_once(path: &std::path::Path) -> Option<String> {
-    let stream = crate::sys::control::connect(path).ok()?;
-    stream.set_read_timeout(Some(Duration::from_millis(2500))).ok()?;
-    let mut w = stream.try_clone().ok()?;
-    write_frame(&mut w, &ClientFrame::Board).ok()?;
-    let mut line = String::new();
-    std::io::BufReader::new(stream).read_line(&mut line).ok()?;
-    match serde_json::from_str::<ServerFrame>(line.trim()).ok()? {
+    match ask_once(path, &ClientFrame::Board)? {
         ServerFrame::Board { json } => Some(json),
         _ => None,
     }
+}
+
+/// Close a workspace in the session at `path`. Empty when it is gone, else why it stays; `None` when
+/// the session did not answer.
+pub fn close_workspace_at(path: &std::path::Path, pane: usize, wid: Option<String>) -> Option<String> {
+    match ask_once(path, &ClientFrame::CloseWorkspace { pane, wid })? {
+        ServerFrame::Exit { message } => Some(message),
+        _ => None,
+    }
+}
+
+/// One frame out and one back, on a connection of its own.
+fn ask_once(path: &std::path::Path, frame: &ClientFrame) -> Option<ServerFrame> {
+    let stream = crate::sys::control::connect(path).ok()?;
+    stream.set_read_timeout(Some(Duration::from_millis(2500))).ok()?;
+    let mut w = stream.try_clone().ok()?;
+    write_frame(&mut w, frame).ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(stream).read_line(&mut line).ok()?;
+    serde_json::from_str(line.trim()).ok()
 }
 
 /// Find the live session with this instance id, wherever it has been renamed to.
@@ -1102,6 +1121,7 @@ enum SrvEvent {
     /// Hand a brief to the agent in a pane — refused unless that agent carries the worker scope.
     BindChat { pane: usize, chat: String },
     StartWork { id: String, cwd: String, task: String, copy: bool },
+    CloseWorkspace { pane: usize, wid: Option<String>, stream: crate::sys::control::Stream },
     AssignBrief { pane: usize, brief: String },
     /// Mint a brief and set a planner drafting it — refused unless that agent carries the planner
     /// scope.
@@ -1983,6 +2003,11 @@ pub fn server_main(name: &str, file: Option<String>) -> Result<()> {
                 app.start_work(id, cwd.into(), &task, copy);
                 app.needs_redraw = true;
             }
+            Ok(SrvEvent::CloseWorkspace { pane, wid, stream }) => {
+                let why = app.close_workspace(pane, wid.as_deref()).err().unwrap_or_default();
+                let _ = send_exit(&stream, why);
+                app.needs_redraw = true;
+            }
             Ok(SrvEvent::AssignBrief { pane, brief }) => {
                 // THE ONE PLACE THIS CAN BE REFUSED, AND IT FAILS CLOSED.
                 //
@@ -2422,6 +2447,13 @@ fn client_connection(
         }
         Ok(ClientFrame::StartWork { id, cwd, task, copy }) => {
             let _ = tx.send(SrvEvent::StartWork { id: id.clone(), cwd: cwd.clone(), task: task.clone(), copy: *copy });
+            return;
+        }
+        Ok(ClientFrame::CloseWorkspace { pane, wid }) => {
+            if let Ok(w) = stream.try_clone() {
+                let _ = w.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = tx.send(SrvEvent::CloseWorkspace { pane: *pane, wid: wid.clone(), stream: w });
+            }
             return;
         }
         Ok(ClientFrame::Open { path }) => {
