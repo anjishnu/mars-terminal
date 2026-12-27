@@ -10520,6 +10520,8 @@ fi
         // Notes the harness files as user messages are not what the person asked.
         let note = serde_json::json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":"a background task finished"}});
         assert_eq!(talk(&[note]).facts(None, None).ask, "make the refund test pass");
+        let recap = serde_json::json!({"type":"user","isCompactSummary":true,"message":{"content":"<artifact-content-authored-by-others/>\nThe summarized conversation included a page."}});
+        assert_eq!(talk(&[recap]).facts(None, None).ask, "make the refund test pass", "a summary is not a request");
         let f = talk(&[person("[Request interrupted by user]")]).facts(Some("idle"), None);
         assert_eq!((f.state, f.now.as_str()), (Some(State::Idle), "You stopped it"));
         let f = talk(&[does("Bash", serde_json::json!({"command":"curl -H token:hunter2hunter2 x.test"}))]).facts(Some("busy"), None);
